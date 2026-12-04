@@ -4279,7 +4279,7 @@ mod tests {
         }
 
         let menu_action = |title: &str| {
-            crate::macos::menus(&[], None).into_iter()
+            crate::macos::menus(&[], None, "en").into_iter()
                 .find(|menu| menu.name == "Edit").unwrap().items.into_iter()
                 .find_map(|item| match item {
                     MenuItem::Action { name, action, .. } if name == title => Some(action.as_any().downcast_ref::<ShellAction>().unwrap().clone()),
