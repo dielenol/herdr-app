@@ -188,8 +188,11 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
     values
 }
 
-fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
+fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
     let settings_frame = values.contains_key("unavailableLayoutOptions");
+    if settings_frame {
+        values.entry("rebuildsOnLaunch".into()).or_insert(Value::Bool(false));
+    }
     let mut module = HostModule::new("herdr");
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
@@ -1409,6 +1412,14 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
             assert_eq!(tree.matches("st-check-updates").count(), usize::from(app != "source"), "{tree}");
         }
     }
+    let mut p = props();
+    p["section"] = json!("updates");
+    let mut values = fixture(true, p, updates("source", "current"));
+    values.insert("rebuildsOnLaunch".into(), Value::Bool(true));
+    let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+    assert!(tree.contains("at most once a day") && tree.contains("Korean patches"), "{tree}");
+    assert!(tree.contains("This edition uses your installed herdr-core."), "{tree}");
+    assert!(!tree.contains("check-app") && !tree.contains("every hour"), "{tree}");
     for (checking, checked, asked) in [
         (false, None, false), (false, None, true),
         (true, None, false), (true, None, true),

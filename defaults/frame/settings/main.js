@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
+import { hc, exec, run, theme, themes, fonts, updates, rebuildsOnLaunch, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -1029,6 +1029,7 @@ export default class Settings extends View {
     const u = updates();
     const a = u.app;
     const c = u.core;
+    const localRebuilds = rebuildsOnLaunch();
     const checks = !u.off_because && u.checks !== false;
     const at = (secs) => {
       const d = new Date(secs * 1000);
@@ -1059,7 +1060,9 @@ export default class Settings extends View {
     if (u.off_because) {
       app = [disabled, null];
     } else if (!a.updates) {
-      app = ["This build updates with git.", null];
+      app = [localRebuilds
+        ? "Herdr checks for new releases when opened, at most once a day. Updates are rebuilt with Korean patches in the background and take effect the next time you open Herdr."
+        : "This build updates with git.", null];
     } else if (a.downloading) {
       app = [a.available ? `Downloading ${a.available}…` : "Downloading…", null];
     } else if (a.available || a.error) {
@@ -1082,7 +1085,7 @@ export default class Settings extends View {
               ? [`${c.ready} is available. Your terminals keep running through the update.`, primary("st-core-update", "Update herdr-core", () => run("app.update_core"))]
               : checks
                 ? [null, null]
-                : ["This build does not check for new core releases.", null];
+                : [localRebuilds ? "This edition uses your installed herdr-core." : "This build does not check for new core releases.", null];
 
     const descriptions = {
       auto: "Checks hourly and installs downloaded updates when you quit or restart.",

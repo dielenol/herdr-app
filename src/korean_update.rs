@@ -2,6 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 fn updater(executable: &Path) -> Option<PathBuf> {
     let contents = executable.parent()?.parent()?;
@@ -32,6 +39,7 @@ pub unsafe fn prepare() -> Option<PathBuf> {
             std::env::set_var("PATH", path);
         }
     }
+    ACTIVE.store(true, Ordering::Relaxed);
     Some(script)
 }
 

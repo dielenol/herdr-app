@@ -1347,7 +1347,7 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 }
 
 fn settings_frame_declarations() -> String {
-    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
+    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function rebuildsOnLaunch(): boolean;")
 }
 
 const PALETTE_TEXT_DECLARATION: &str = "export function paletteText(text: string): string;";
@@ -1629,6 +1629,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     if settings_frame {
         module
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
+            .function("rebuildsOnLaunch", |_| {
+                #[cfg(target_os = "macos")]
+                let rebuilds = crate::korean_update::active();
+                #[cfg(not(target_os = "macos"))]
+                let rebuilds = false;
+                Ok(HostValue::Bool(rebuilds))
+            })
             .declarations(settings_frame_declarations())
     } else if inst.name == "frame-palette" {
         module
