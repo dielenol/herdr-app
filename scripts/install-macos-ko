@@ -23,7 +23,11 @@ UPSTREAM = "https://github.com/herdrdev/herdr-app.git"
 RELEASE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SCRIPT = Path(__file__).resolve()
 HOME = Path.home()
-APP = HOME / "Applications" / f"{NAME}.app"
+APP = Path("/Applications") / f"{NAME}.app"
+# An existing per-user installation keeps updating its own bundle.
+user_bundle = HOME / "Applications" / APP.name
+if SCRIPT == user_bundle / "Contents/Resources/herdr-ko.py":
+    APP = user_bundle
 APP_HOME = HOME / ".config/herdr-app-ko"
 STATE = APP_HOME / "updater"
 TARGET_DIR = HOME / ".cache/herdr-ko/target"
