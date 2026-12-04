@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 // Exercise the shipped palette's handler with the pixel deltas from GPUI.
 class Element {
-  nodes: Element[] = [];
+  nodes: (Element | string)[] = [];
   calls: Record<string, any[]> = {};
   constructor() {
     const proxy: Element = new Proxy(this, {
@@ -19,10 +19,14 @@ class Element {
   }
 }
 const source = await readFile(new URL("../defaults/frame/palette/main.js", import.meta.url), "utf8");
+const korean = JSON.parse(await readFile(new URL("../defaults/i18n/ko.json", import.meta.url), "utf8")).exact as Record<string, string>;
 const element = () => new Element();
 let platform = "linux";
 const icons: string[] = [];
 let dark = true;
+let koreanEnabled = false;
+let layoutNames = ["main", "win98"];
+const commandsRun: [string, unknown][] = [];
 const home = "/home/app";
 let disk: Record<string, string> = {};
 const shipped = [["graphite", false], ["ink", false], ["moss", false], ["paper", true], ["atom-one-dark", false], ["mine-light", true], ["win98", true]];
@@ -35,7 +39,10 @@ const values = {
     { name: "tab.rename", args: [{ name: "id", required: false }, { name: "name", required: true }], about: "Rename a tab." },
     { name: "layout.resize", args: [{ name: "id", required: true }, { name: "px", required: false }], about: "Resize." },
     { name: "tab.new", args: [{ name: "name", required: false }], about: "New tab." },
-  ], layouts: () => ["main", "win98"], shared: () => "main",
+  ], layouts: () => layoutNames, shared: () => "main",
+  herdr: { paletteText: (text: string) => koreanEnabled ? korean[text] ?? text : text },
+  run: (name: string, args: unknown) => commandsRun.push([name, args]),
+  props: () => ({ overlay: "palette" }), closeOverlay: () => {}, localStorage: { setItem() {} },
   themes: () => shipped.map(([name, light]) => ({ name, light })), settings: () => ({ dark }),
   appHome: () => home,
   readdir: async (path: string) => {
@@ -56,13 +63,60 @@ const body = source
   .replace("export default class Palette", "class Palette")
   .replace("export async function modPalettes", "async function modPalettes");
 const { Palette, modPalettes, keyOf, formatShortcut } = new Function(...Object.keys(values), `${body}\nreturn { Palette, modPalettes, keyOf, formatShortcut };`)(...Object.values(values));
-function find(root: Element, id: string): Element | undefined {
-  if (root?.calls?.id?.[0] === id) return root;
-  for (const child of root?.nodes ?? []) {
+function find(root: Element | string, id: string): Element | undefined {
+  if (typeof root === "string") return;
+  if (root.calls.id?.[0] === id) return root;
+  for (const child of root.nodes) {
     const found = find(child, id);
     if (found) return found;
   }
 }
+
+test("Korean command titles are searchable and highlighted while English aliases still run the same command", () => {
+  koreanEnabled = true;
+  layoutNames = ["main", "win98", "terminals", "Files"];
+  commandsRun.length = 0;
+  try {
+    const view = new Palette();
+    view.at = 0; view.scroll = 0; view.input = {}; view.handle = {}; view.recent = [];
+    view.mods = [{ title: "Files", command: "tools.open", mod: "tools" }];
+    const theme = { accent: "accent", muted: "muted" };
+
+    view.query = "새";
+    const [row] = view.rows();
+    expect(row.e.displayTitle).toBe("새 탭");
+    const highlighted = view.title(theme, row.e.displayTitle, row.hits, false);
+    expect(highlighted.nodes.map((span: Element) => [span.nodes[0], span.calls.text_color[0]])).toEqual([["새", "accent"], ["\u00a0탭", "muted"]]);
+    find(view.render(), "pl-0")!.calls.on_click[0]();
+
+    for (const query of ["New tab", "new task"]) {
+      view.query = query;
+      const [alias] = view.rows();
+      expect(alias.e.id).toBe(row.e.id);
+      expect(alias.e.displayTitle).toBe("새 탭");
+      expect(alias.hits).toEqual([]);
+      find(view.render(), "pl-0")!.calls.on_click[0]();
+    }
+    expect(commandsRun).toEqual([["tab.new", {}], ["tab.new", {}], ["tab.new", {}]]);
+
+    view.query = "레이아웃 Files";
+    const [layout] = view.rows();
+    expect(layout.e.displayTitle).toBe("레이아웃: Files");
+    expect(layout.e.args).toEqual({ name: "Files" });
+
+    view.query = "레이아웃 터미널";
+    const [builtIn] = view.rows();
+    expect(builtIn.e.displayTitle).toBe("레이아웃: 터미널");
+    expect(builtIn.e.args).toEqual({ name: "terminals" });
+
+    view.query = "Files";
+    const mod = view.rows().find(({ e }: any) => e.name === "tools.open");
+    expect(mod.e.displayTitle ?? mod.e.title).toBe("Files");
+  } finally {
+    koreanEnabled = false;
+    layoutNames = ["main", "win98"];
+  }
+});
 
 test("shortcut labels follow the key grammar on both platforms", () => {
   for (const [keys, linux, mac] of [

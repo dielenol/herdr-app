@@ -194,6 +194,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
+    module = module.function("paletteText", |a| Ok(a.string(0)?.to_owned().into()));
     module = module.function("feedbackPreview", |a| {
         Ok(to_host(
             &json!({"available":true,"body":{"message":a.string(0)?,"email":a.string(1)?}}),
@@ -290,11 +291,12 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             Ok(std::future::ready(result))
         });
     }
-    if settings_frame {
-        module.declarations(super::settings_frame_declarations())
+    let declarations = if settings_frame {
+        super::settings_frame_declarations()
     } else {
-        module.declarations(DECLARATIONS)
-    }
+        DECLARATIONS.to_owned()
+    };
+    module.declarations(format!("{declarations}\n{}", super::PALETTE_TEXT_DECLARATION))
 }
 
 #[gpui::test]

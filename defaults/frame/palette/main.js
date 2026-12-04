@@ -10,6 +10,10 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exists, readdir, readFile } from "fs/promises";
 import { appHome, commands, layouts, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
+import * as herdr from "herdr";
+
+// The standalone mod checker does not load the palette frame's private host functions.
+const paletteText = herdr.paletteText ?? ((text) => text);
 
 // The list keeps one height while you move: rows and group titles have fixed
 // heights, and the window shows as many as fit in LIST_H.
@@ -153,17 +157,23 @@ function entries(mods = []) {
     .filter(([n]) => !(mac && n.startsWith("window.")))
     .map(([name, args, group, title, words]) => ({ name, args, group, title, words }));
   const shown = layouts();
+  const layoutLabel = paletteText("Layout");
+  const builtInLayouts = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" };
   for (const l of shown) {
-    const t = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
-    list.push({ name: "layout.switch", args: { name: l }, group: "Layout", title: `Layout: ${t}`, words: `look ${l}` });
+    const builtIn = Object.hasOwn(builtInLayouts, l) ? builtInLayouts[l] : null;
+    const name = builtIn ?? l.charAt(0).toUpperCase() + l.slice(1);
+    const displayName = builtIn ? paletteText(builtIn) : name;
+    list.push({ name: "layout.switch", args: { name: l }, group: "Layout", title: `Layout: ${name}`, displayTitle: `${layoutLabel}: ${displayName}`, words: `look ${l}` });
   }
   // `app.theme` sets the half of its theme's lightness, so only the themes
   // that can show now are offered: dark ones in a dark window, light ones in a
   // light one. A theme named like a layout is that layout's own (as in Settings).
   const dark = Boolean(settings().dark);
+  const themeLabel = paletteText("Theme");
   for (const { name, light } of themes()) {
     if (Boolean(light) === dark || (name !== shared("layout") && shown.includes(name))) continue;
-    list.push({ name: "app.theme", args: { name }, group: "App", title: `Theme: ${name.replace(/-/g, " ")}`, words: "colors look" });
+    const label = name.replace(/-/g, " ");
+    list.push({ name: "app.theme", args: { name }, group: "App", title: `Theme: ${label}`, displayTitle: `${themeLabel}: ${label}`, words: "colors look" });
   }
   // Anything new in the app shows up too, until it gets a better name here.
   const named = new Set(NAMED.map(([n]) => n));
@@ -171,7 +181,7 @@ function entries(mods = []) {
     if (named.has(c.name) || HIDDEN.has(c.name) || c.args.some((a) => a.required && a.name !== "name")) continue;
     list.push({ name: c.name, args: {}, ...titleOf(c.name), words: c.about });
   }
-  const all = list.map((e) => ({ ...e, id: `${e.name}:${JSON.stringify(e.args)}` }));
+  const all = list.map((e) => ({ ...e, displayTitle: e.displayTitle ?? paletteText(e.title), id: `${e.name}:${JSON.stringify(e.args)}` }));
   if (!mods.length) return all;
   const have = new Set(all.map((e) => entryId(e.name, e.args)));
   for (const p of mods) {
@@ -270,7 +280,7 @@ function fuzzy(q, text) {
     run = i === at && hits.length ? run + 1 : 0;
     score += 1 + (start ? 6 : 0) + run * 3 - Math.min(i - at, 6) * 0.3;
     hits.push(i);
-    at = i + 1;
+    at = i + ch.length;
   }
   return { score: score - text.length * 0.02, hits };
 }
@@ -329,21 +339,25 @@ export default class Palette extends View {
     const rank = (e) => this.recent.indexOf(e.id);
     return all
       .map((e) => {
-        const title = fuzzy(q, e.title);
-        const more = fuzzy(q, `${e.group} ${e.title} ${e.name} ${e.words}`);
-        const best = title ?? (more && { score: more.score - 4, hits: [] });
-        return best && { e, score: best.score, hits: best.hits };
+        const display = e.displayTitle ?? e.title;
+        const visible = fuzzy(q, display);
+        if (visible) return { e, score: visible.score, hits: visible.hits };
+        const original = display !== e.title ? fuzzy(q, e.title) : null;
+        const more = original ?? fuzzy(q, `${e.group} ${e.title} ${e.name} ${e.words}`);
+        // An English alias can find a translated label without highlighting unrelated letters.
+        return more && { e, score: more.score - (original ? 0 : 4), hits: [] };
       })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score || (rank(a.e) < 0 ? 99 : rank(a.e)) - (rank(b.e) < 0 ? 99 : rank(b.e)));
   }
 
-  title(t, text, hits, on, mode) {
-    if (!hits?.length) return div().text_color(on ? t.foreground : t.muted).child(text, mode);
+  title(t, text, hits, on) {
+    if (!hits?.length) return div().text_color(on ? t.foreground : t.muted).child(text, "verbatim");
     const parts = [];
     let cur = "";
     let lit = false;
-    [...text].forEach((ch, i) => {
+    let i = 0;
+    for (const ch of text) {
       const h = hits.includes(i);
       if (h !== lit && cur) {
         parts.push([cur, lit]);
@@ -351,9 +365,10 @@ export default class Palette extends View {
       }
       lit = h;
       cur += ch;
-    });
+      i += ch.length;
+    }
     if (cur) parts.push([cur, lit]);
-    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : on ? t.foreground : t.muted).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"), mode)));
+    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : on ? t.foreground : t.muted).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"), "verbatim")));
   }
 
   render() {
@@ -394,7 +409,7 @@ export default class Palette extends View {
     const list = [];
     rows.forEach((r, i) => {
       const { head, title, row } = tops[i];
-      if (head && visible(title, row)) list.push(place(h_flex(), title, row).px(14).pb(4).items_end().text_size(11).font_semibold().text_color(t.dim).child(r.head));
+      if (head && visible(title, row)) list.push(place(h_flex(), title, row).px(14).pb(4).items_end().text_size(11).font_semibold().text_color(t.dim).child(r.head, GROUPS.includes(r.head) ? undefined : r.e.mode));
       if (!visible(row, row + ROW_H)) return;
       const on = i === this.at;
       const k = keyOf(r.e, bound);
@@ -411,7 +426,7 @@ export default class Palette extends View {
           .when(on, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
           .on_click(() => this.go(r.e))
-          .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on, r.e.mode)))
+          .child(div().flex_1().min_w(0).child(this.title(t, r.e.displayTitle ?? r.e.title, r.hits, on)))
           .when(Boolean(this.query), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(r.e.group, r.e.mode)))
           .when(Boolean(k), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(formatShortcut(k, mac)))),
       );

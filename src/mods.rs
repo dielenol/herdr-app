@@ -1350,6 +1350,8 @@ fn settings_frame_declarations() -> String {
     format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
 }
 
+const PALETTE_TEXT_DECLARATION: &str = "export function paletteText(text: string): string;";
+
 fn module(inst: Instance, copy: u64) -> HostModule {
     let reads = Rc::new(RefCell::new(LiveReads::default()));
     LIVE_READS.with_borrow_mut(|copies| {
@@ -1628,6 +1630,10 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         module
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
             .declarations(settings_frame_declarations())
+    } else if inst.name == "frame-palette" {
+        module
+            .function("paletteText", |a| Ok(herdr_shell::translate_text(a.string(0)?).into()))
+            .declarations(format!("{DECLARATIONS}\n{PALETTE_TEXT_DECLARATION}"))
     } else {
         module.declarations(DECLARATIONS)
     }
