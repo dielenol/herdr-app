@@ -12,6 +12,7 @@ use crate::mods::Request;
 use crate::settings::{self, color as c};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use herdr_shell::translate_text;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -75,6 +76,10 @@ pub struct Setup {
 }
 
 pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
+    // Setup runs before the main window composes the person's settings.
+    if let Ok(person) = settings::load_person() {
+        crate::i18n::set_language(person.language.as_deref().unwrap_or("en"));
+    }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("Herdr".into()), ..Default::default() }),
@@ -147,7 +152,7 @@ impl Setup {
         if matches!(self.state, State::Busy(_)) { return; }
         self.state = State::Busy("Choosing herdr-core…");
         cx.notify();
-        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use this herdr-core".into()) });
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(translate_text("Use this herdr-core").into()) });
         cx.spawn_in(window, async move |this, cx| {
             let paths = paths.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -163,12 +168,12 @@ impl Setup {
 
     fn use_windows(&mut self, cx: &mut Context<Self>) {
         if let Err(e) = settings::clear_wsl() {
-            self.state = State::Failed(format!("Cannot save settings: {e}"));
+            self.state = State::Failed(translate_text(&format!("Cannot save settings: {e}")));
             cx.notify();
             return;
         }
         if !crate::update::relaunch() {
-            self.state = State::Failed("Cannot restart Herdr. Close and reopen it to continue without WSL.".into());
+            self.state = State::Failed(translate_text("Cannot restart Herdr. Close and reopen it to continue without WSL."));
             cx.notify();
             return;
         }
@@ -238,9 +243,9 @@ fn choose_core(bin: PathBuf) -> Result<(PathBuf, Option<String>), String> {
         crate::core_bin::version(&bin)
     };
     if version.is_none() {
-        return Err(format!("{} isn't herdr-core (it should answer `--version` with `hc …`)", bin.display()));
+        return Err(translate_text(&format!("{} isn't herdr-core (it should answer `--version` with `hc …`)", bin.display())));
     }
-    let warning = settings::remember_core(&bin.to_string_lossy()).err().map(|e| format!("Cannot save settings: {e}"));
+    let warning = settings::remember_core(&bin.to_string_lossy()).err().map(|e| translate_text(&format!("Cannot save settings: {e}")));
     Ok((bin, warning))
 }
 
@@ -257,13 +262,14 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div>
         .font_weight(FontWeight::SEMIBOLD)
         .when(primary, |d| d.bg(c("accent")).text_color(c("accent_foreground")).hover(|s| s.opacity(0.9)))
         .when(!primary, |d| d.border_1().border_color(c("border")).text_color(c("foreground")).hover(|s| s.bg(c("raised"))))
-        .child(label)
+        .child(translate_text(label))
 }
 
 impl Render for Setup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = matches!(self.state, State::Busy(_));
         let (title, body, foot) = self.words();
+        let body = if matches!(self.need, Need::Connect(_)) { body } else { translate_text(&body) };
         let wsl = crate::wsl::active().is_some();
         let actions = match &self.need {
             Need::Install => div()
@@ -310,14 +316,14 @@ impl Render for Setup {
                             .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)).flex_shrink_0())
                             // Constrain the title to the space beside the icon so long
                             // WSL distro names wrap instead of widening the whole row.
-                            .child(div().flex_1().min_w_0().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
+                            .child(div().flex_1().min_w_0().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(translate_text(&title))),
                     )
                     .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body))
                     .child(actions)
-                    .child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(c("dim")).child(foot))
+                    .child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(c("dim")).child(translate_text(&foot)))
                     .child(match &self.state {
                         State::Ready => div(),
-                        State::Busy(what) => div().text_size(px(13.0)).text_color(c("accent")).child(*what),
+                        State::Busy(what) => div().text_size(px(13.0)).text_color(c("accent")).child(translate_text(what)),
                         State::Failed(e) => div().text_size(px(13.0)).text_color(c("blocked")).child(e.clone()),
                     }),
             )

@@ -217,7 +217,7 @@ export default class Changes extends View {
         if (!this.open && !this.closed && files.length) this.open = files[0].path;
         if (this.open) {
           try { await this.load(this.open, context); }
-          catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
+          catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"], { notice: true }); }
         }
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
@@ -231,11 +231,13 @@ export default class Changes extends View {
     const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
     if (!file) return;
     let lines;
+    let notice = false;
     if (file.fresh || (!this.hasHead && file.status === "A")) {
       const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
-      if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
-      else if (text.includes("\0")) lines = ["Binary file · no text diff"];
-      else {
+      if (text === null || text.includes("\0")) {
+        lines = [text === null ? "Cannot preview this file (binary, too large, or unreadable)" : "Binary file · no text diff"];
+        notice = true;
+      } else {
         file.add = countLines(text);
         lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
       }
@@ -243,13 +245,15 @@ export default class Changes extends View {
       const r = await exec("git", [...READ, "diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
       if (r.code !== 0) throw new Error(r.stderr);
       const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-      lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
+      notice = first < 0;
+      lines = notice ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
     }
-    if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), { notice });
   }
 
-  setLines(lines) {
+  setLines(lines, { notice = false } = {}) {
     this.rows = diffRows(lines);
+    this.diffNotice = notice;
     this.longest = Math.max(0, ...this.rows.map(row => displayColumns(row.text)));
     this.gutterChars = Math.max(4, String(Math.max(0, ...this.rows.map(row => row.number ?? 0))).length);
   }
@@ -290,7 +294,7 @@ export default class Changes extends View {
     if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text, "verbatim");
     return h_flex().w_full().h(height).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
       .child(div().w(this.gutter(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
-      .child(div().flex_1().min_w(0).truncate().child(text, "verbatim"));
+      .child(div().flex_1().min_w(0).truncate().child(text, this.diffNotice ? undefined : "verbatim"));
   }
 
   render(cx) {

@@ -3299,7 +3299,10 @@ impl Render for TerminalView {
         let fit_view = cx.entity().downgrade();
         let selection_view = fit_view.clone();
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
-        let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
+        let ended = self.ended.as_deref().map(|reason| match reason {
+            "exited" | "killed" | "finished" | "ended" => herdr_shell::translate_text(reason),
+            _ => reason.to_owned(),
+        }).or_else(|| self.lost.then(|| herdr_shell::translate_text("reconnecting to core…")));
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
         if let Some(input) = &search_input {
             let placeholder = SharedString::from(herdr_shell::translate_text("Find in terminal"));
@@ -3700,7 +3703,7 @@ impl Render for TerminalView {
                         .bg(crate::settings::color("raised"))
                         .text_color(hsla(vt::theme().fg))
                         .text_xs()
-                        .child(*label),
+                        .child(herdr_shell::translate_text(label)),
                 )
             })
     }

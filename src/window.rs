@@ -5137,7 +5137,7 @@ impl AppWindow {
                     .items_center()
                     .justify_center()
                     .text_color(c("dim"))
-                    .child("no agents yet. start claude, codex or pi in a terminal")
+                    .child(herdr_shell::translate_text("no agents yet. start claude, codex or pi in a terminal"))
                     .into_any_element(),
             },
             Content::Context { pane, .. } => {
@@ -5167,8 +5167,8 @@ impl AppWindow {
                                 .p(settings::z(12.0)).text_center().whitespace_normal()
                                 .when(opacity < 1.0, |d| d.bg(surface).rounded(radius))
                                 .child(div().text_size(settings::z(16.0)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c("foreground")).child("No space open"))
-                                .child(div().w_full().text_size(settings::z(13.0)).text_color(c("muted")).child(hint)))
+                                    .text_color(c("foreground")).child(herdr_shell::translate_text("No space open")))
+                                .child(div().w_full().text_size(settings::z(13.0)).text_color(c("muted")).child(herdr_shell::translate_text(&hint))))
                             .into_any_element()
                     }
                 };
@@ -5659,7 +5659,7 @@ impl AppWindow {
             .shadow_lg()
             .occlude()
             .text_size(settings::z(13.0))
-            .child(div().text_color(c("foreground")).child(label.clone()))
+            .child(div().text_color(c("foreground")).child(herdr_shell::translate_text(&label)))
             .when(app_ready, |pill| pill.child(
                 div()
                     .id("update-restart")
@@ -5673,11 +5673,11 @@ impl AppWindow {
                     .text_color(c("accent_foreground"))
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(|s| s.opacity(0.9))
-                    .child("Restart")
+                    .child(herdr_shell::translate_text("Restart"))
                     .on_click(cx.listener(|this, _, w, cx| this.run("app.update", json!({}), w, cx))),
             ))
             .child(div().id("update-notes").px(settings::z(6.0)).cursor_pointer().text_color(c("accent"))
-                .child(if app_ready || success { "What changed" } else { "Open Updates" })
+                .child(herdr_shell::translate_text(if app_ready || success { "What changed" } else { "Open Updates" }))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if success { this.update_success = false; }
                     this.run("app.settings", json!({ "section": "updates" }), w, cx);
