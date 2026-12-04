@@ -10,6 +10,8 @@ mod files;
 mod hc;
 mod i18n;
 mod keys;
+#[cfg(target_os = "macos")]
+mod korean_update;
 mod layout;
 mod layout_sync;
 mod links;
@@ -106,6 +108,9 @@ fn prepare_wsl_check() -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // SAFETY: main has not started any threads.
+    #[cfg(target_os = "macos")]
+    let korean_updater = unsafe { korean_update::prepare() };
     i18n::install();
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
@@ -148,6 +153,8 @@ fn main() {
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
         Some("-V" | "--version" | "version") => return println!("herdr-app {}", env!("CARGO_PKG_VERSION")),
+        #[cfg(target_os = "macos")]
+        Some("--check-korean-build") => std::process::exit(i32::from(!korean_update::smoke())),
         Some(other) => {
             eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
@@ -171,6 +178,10 @@ fn main() {
     update::set_mode(settings::updates_setting(&person).unwrap_or_default());
     if update::apply_on_startup() {
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(updater) = korean_updater {
+        korean_update::start(&updater);
     }
 
     telemetry::clock();

@@ -1,0 +1,295 @@
+#!/usr/bin/python3
+"""Install and follow upstream releases of the local Korean Herdr build."""
+
+import argparse
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+
+NAME = "Herdr 한국어"
+BUNDLE_ID = "dev.herdr.app.ko"
+UPSTREAM = "https://github.com/herdrdev/herdr-app.git"
+RELEASE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SCRIPT = Path(__file__).resolve()
+HOME = Path.home()
+APP = HOME / "Applications" / f"{NAME}.app"
+APP_HOME = HOME / ".config/herdr-app-ko"
+STATE = APP_HOME / "updater"
+TARGET_DIR = HOME / ".cache/herdr-ko/target"
+TOOLCHAIN = HOME / ".local/share/herdr-ko-toolchain"
+EXE = "Contents/MacOS/Herdr"
+RESOURCES = "Contents/Resources"
+BUILD_ENV = (
+    "PATH", "ZIG", "ZIG_GLOBAL_CACHE_DIR", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME",
+    "CARGO_BUILD_TARGET", "LIBCLANG_PATH", "SDKROOT", "DEVELOPER_DIR",
+    "MACOSX_DEPLOYMENT_TARGET", "CARGO_PROFILE_RELEASE_DEBUG",
+)
+LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+
+def run(*args, cwd=None, env=None, capture=False, timeout=None):
+    # Forward subprocess output to the same log when launched in the background.
+    result = subprocess.run(
+        args, cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else sys.stdout, stderr=sys.stderr,
+        text=True, timeout=timeout,
+    )
+    return result.stdout.strip() if capture else None
+
+
+def git(repo, *args, capture=False, timeout=120):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    return run(
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Herdr Korean",
+        "-c", "user.email=herdr-ko@localhost", "-c", "commit.gpgSign=false",
+        "-c", "rerere.enabled=false", "-C", repo, *args,
+        env=env, capture=capture, timeout=timeout,
+    )
+
+
+def version_key(value):
+    match = RELEASE.fullmatch(value)
+    if match is None:
+        raise ValueError(f"Invalid release version: {value}")
+    return tuple(map(int, match.groups()))
+
+
+def binary_version(binary):
+    if not run("/usr/bin/file", "-b", binary, capture=True).startswith("Mach-O"):
+        raise ValueError(f"{binary} is not a macOS executable")
+    run(binary, "--check-korean-build", timeout=20)
+    value = run(binary, "--version", capture=True, timeout=20)
+    if not value.startswith("herdr-app "):
+        raise ValueError(f"Unexpected executable version: {value}")
+    value = value[len("herdr-app "):]
+    version_key(value)
+    return value
+
+
+@contextmanager
+def update_lock():
+    APP_HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def bundle_info():
+    if APP.is_symlink() or not APP.is_dir():
+        raise ValueError(f"Unexpected installation path: {APP}")
+    with (APP / "Contents/Info.plist").open("rb") as info:
+        plist = plistlib.load(info)
+    if plist.get("CFBundleIdentifier") != BUNDLE_ID:
+        raise ValueError(f"Refusing to replace the existing bundle at {APP}")
+    return plist
+
+
+def verify_bundle(app):
+    run("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
+
+
+def publish(staged, exists):
+    # APFS swaps complete bundles in one operation. First install must not
+    # replace anything created while the new bundle was being prepared.
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    flag = 0x00000002 if exists else 0x00000004  # RENAME_SWAP / RENAME_EXCL
+    if rename(os.fsencode(staged), os.fsencode(APP), flag) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(APP))
+
+
+def install_bundle(source, binary, version, config):
+    if binary_version(binary) != version:
+        raise ValueError(f"{binary} is not herdr-app {version}")
+    APP.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".herdr-ko-", dir=APP.parent) as directory:
+        staged = Path(directory) / APP.name
+        executable = staged / EXE
+        executable.parent.mkdir(parents=True)
+        shutil.copyfile(binary, executable)
+        executable.chmod(0o755)
+        resources = staged / RESOURCES
+        resources.mkdir()
+        for name in ("assets/icons/Herdr.icns", "LICENSE", "THIRD-PARTY-NOTICES"):
+            shutil.copyfile(source / name, resources / Path(name).name)
+        shutil.copyfile(SCRIPT, resources / "herdr-ko.py")
+        (resources / "updater.json").write_text(json.dumps(config) + "\n", encoding="utf-8")
+        plist = {
+            "CFBundleExecutable": "Herdr",
+            "CFBundleIdentifier": BUNDLE_ID,
+            "CFBundleName": NAME,
+            "CFBundleDisplayName": NAME,
+            "CFBundleIconFile": "Herdr",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
+            "NSMicrophoneUsageDescription": "Herdr에서 실행하는 터미널 프로그램이 마이크를 사용할 수 있습니다.",
+            "NSCameraUsageDescription": "Herdr에서 실행하는 터미널 프로그램이 카메라를 사용할 수 있습니다.",
+            "NSAppleEventsUsageDescription": "Herdr에서 실행하는 터미널 프로그램이 다른 앱을 제어할 수 있습니다.",
+            "NSPrincipalClass": "NSApplication",
+            "NSHighResolutionCapable": True,
+        }
+        with (staged / "Contents/Info.plist").open("wb") as info:
+            plistlib.dump(plist, info)
+        run("/usr/bin/codesign", "--force", "--sign", "-", staged)
+        verify_bundle(staged)
+        try:
+            with (APP_HOME / "settings.json").open("x", encoding="utf-8") as settings:
+                settings.write('{"language":"ko"}\n')
+        except FileExistsError:
+            pass
+        exists = APP.exists() or APP.is_symlink()
+        if exists:
+            bundle_info()
+            verify_bundle(APP)
+        publish(staged, exists)
+    try:
+        run(LSREGISTER, "-f", APP, timeout=10)
+    except (subprocess.SubprocessError, OSError) as error:
+        print(f"Launch Services registration: {error}", file=sys.stderr)
+    print(f"Installed Herdr {version}: {APP}")
+
+
+def verify_upstream(repo):
+    if git(repo, "config", "--local", "--get", "remote.origin.url", capture=True) != UPSTREAM:
+        raise ValueError(f"origin must point to {UPSTREAM}")
+
+
+def install(binary, base):
+    repo = SCRIPT.parent.parent
+    verify_upstream(repo)
+    branch = git(repo, "symbolic-ref", "HEAD", capture=True)
+    base_version = base.removeprefix("v")
+    version_key(base_version)
+    if base != f"v{base_version}":
+        raise ValueError("The patch base must be a vX.Y.Z release tag")
+    commit = git(repo, "rev-parse", f"refs/tags/{base}^{{commit}}", capture=True)
+    git(repo, "merge-base", "--is-ancestor", commit, branch)
+    env = {name: os.environ[name] for name in BUILD_ENV if name in os.environ}
+    # Finder has no login shell PATH. Keep the installation's chosen toolchain.
+    env.setdefault("CARGO_HOME", str(TOOLCHAIN / "cargo"))
+    env.setdefault("RUSTUP_HOME", str(TOOLCHAIN / "rustup"))
+    env.setdefault("RUSTUP_TOOLCHAIN", "1.95.0")
+    env.setdefault("ZIG", str(TOOLCHAIN / "zig/zig"))
+    env.setdefault("ZIG_GLOBAL_CACHE_DIR", str(TARGET_DIR.with_name("zig")))
+    cargo_bin = Path(env["CARGO_HOME"]) / "bin"
+    env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', os.defpath)}"
+    config = {"repo": str(repo), "branch": branch, "base": commit, "build_env": env}
+    install_bundle(repo, binary.absolute(), base_version, config)
+
+
+def latest_release(repo):
+    refs = git(repo, "ls-remote", "--refs", "--tags", "origin", capture=True, timeout=40)
+    releases = {}
+    for line in refs.splitlines():
+        obj, ref = line.split("\t", 1)
+        version = ref.removeprefix("refs/tags/v")
+        if RELEASE.fullmatch(version):
+            releases[version] = obj
+    if not releases:
+        raise ValueError("The upstream has no stable release tags")
+    latest = max(releases, key=version_key)
+    return latest, releases[latest]
+
+
+def local_patches(repo, config):
+    base = config["base"]
+    revision = git(repo, "rev-parse", config["branch"], capture=True)
+    git(repo, "merge-base", "--is-ancestor", base, revision)
+    if git(repo, "rev-list", "--merges", f"{base}..{revision}", capture=True):
+        raise ValueError("The local Korean branch must contain a linear patch series")
+    return git(repo, "rev-list", "--reverse", f"{base}..{revision}", capture=True).splitlines()
+
+
+def rebuild(repo, version, obj, config):
+    tag = f"refs/tags/v{version}"
+    git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "origin", tag)
+    release = git(repo, "rev-parse", f"{obj}^{{commit}}", capture=True)
+    patches = local_patches(repo, config)
+    git(repo, "merge-base", "--is-ancestor", config["base"], release)
+    with TemporaryDirectory(prefix="herdr-ko-source-") as directory:
+        worktree = Path(directory) / "source"
+        git(repo, "worktree", "add", "--detach", worktree, release)
+        try:
+            if patches:
+                git(worktree, "cherry-pick", "--keep-redundant-commits", *patches)
+            git(worktree, "submodule", "update", "--init", "--recursive", "--depth", "1", timeout=600)
+            env = dict(os.environ, **config["build_env"])
+            env.pop("HERDR_APP_RELEASE", None)
+            env.pop("HERDR_RELEASES_URL", None)
+            env["CARGO_TARGET_DIR"] = str(TARGET_DIR)
+            run("cargo", "build", "--release", "--locked", "-j", "2", cwd=worktree, env=env)
+            target_dir = TARGET_DIR
+            if target := env.get("CARGO_BUILD_TARGET"):
+                target_dir /= target
+            install_bundle(worktree, target_dir / "release/herdr-app", version, config)
+        finally:
+            git(repo, "worktree", "remove", "--force", worktree)
+
+
+def update(action):
+    current = bundle_info()["CFBundleShortVersionString"]
+    config = json.loads((APP / RESOURCES / "updater.json").read_text(encoding="utf-8"))
+    repo = Path(config["repo"])
+    verify_upstream(repo)
+    latest, obj = latest_release(repo)
+    print(f"Installed: {current}. Latest upstream: {latest}.", flush=True)
+    if action != "check" and version_key(latest) > version_key(current):
+        rebuild(repo, latest, obj, config)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="action", required=True)
+    installer = modes.add_parser("install", help="install an existing local build")
+    installer.add_argument("binary", type=Path)
+    installer.add_argument("--patch-base", default="v0.1.20")
+    modes.add_parser("check", help="compare the installed version with upstream")
+    modes.add_parser("update", help="build and install a newer stable upstream release")
+    modes.add_parser("auto", help="run the background launch check")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("macOS is required")
+    with update_lock() as acquired:
+        if not acquired:
+            print("A Herdr Korean installation or update is already running.")
+        elif args.action == "install":
+            install(args.binary, args.patch_base)
+        elif args.action == "auto":
+            stamp = STATE / "last-check"
+            if stamp.exists() and time.time() - stamp.stat().st_mtime < 24 * 60 * 60:
+                return
+            stamp.touch()
+            with (STATE / "update.log").open("w", encoding="utf-8", buffering=1) as log:
+                with redirect_stdout(log), redirect_stderr(log):
+                    try:
+                        update("auto")
+                    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+                        print(f"Herdr Korean update: {error}", file=sys.stderr)
+        else:
+            update(args.action)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"Herdr Korean: {error}")
