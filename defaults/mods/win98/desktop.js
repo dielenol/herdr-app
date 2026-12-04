@@ -7,7 +7,7 @@
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { spaces, run } from "herdr";
-import { C, unit, root, icon, openMenu, openDialog, perform, sfx } from "./kit.js";
+import { C, unit, root, icon, openMenu, openDialog, perform, sfx, translateText } from "./kit.js";
 import { closeSpaceAsk } from "./taskbar.js";
 
 export default class Desktop {
@@ -66,7 +66,7 @@ export default class Desktop {
           .border(u(1))
           .border_color(on ? "#ffff00" : "#00000000")
           .when(on, (el) => el.bg(C.navy))
-          .child(text),
+          .child(text, o.verbatim ? "verbatim" : undefined),
       );
   }
 
@@ -80,6 +80,7 @@ export default class Desktop {
       ...all.map((s) =>
         this.item(u, s.id, s.machine ? "netfolder" : s.active ? "folder-open" : "folder", s.name, {
           selected: s.active,
+          verbatim: true,
           badge: badgeOf(s),
           open: () => run("space.select", { id: s.id }),
           menu: () => [
@@ -96,7 +97,7 @@ export default class Desktop {
                   kind: "message",
                   title: `${s.name} Properties`,
                   icon: "folder",
-                  text: `Type:  Space\nLocation:  ${s.machine ?? "This computer"}\nFolder:  ${s.folder || "~"}\nBranch:  ${s.branch ?? "(none)"}\nContains:  ${s.tabs.length} tab(s)\nStatus:  ${s.status ?? "idle"}`,
+                  text: `Type:  Space\nLocation:  ${s.machine ?? translateText("This computer")}\nFolder:  ${s.folder || "~"}\nBranch:  ${s.branch ?? translateText("(none)")}\nContains:  ${s.tabs.length} tab(s)\nStatus:  ${translateText(s.status ?? "idle")}`,
                 },
               },
             },

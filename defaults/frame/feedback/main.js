@@ -105,7 +105,7 @@ export default class Feedback extends View {
           .child(field(Input.new(this.email)).h(40))
           .child(label("What we send: exactly this JSON, plus the screenshots above. No logs or install ID."))
           .child(v_flex().w_full().p(10).rounded(7).border_1().border_color(t.border).bg(t.background)
-            .children(JSON.stringify(body, null, 2).split("\n").map((line) => div().text_size(11).line_height("15px").text_color(t.dim).child(line))))))
+            .children(JSON.stringify(body, null, 2).split("\n").map((line) => div().text_size(11).line_height("15px").text_color(t.dim).child(line, "verbatim"))))))
       .when(Boolean(this.error), (el) => el.child(div().flex_none().px(24).pt(10).text_size(13).text_color(t.accent).child(this.error)))
       .child(h_flex().flex_none().px(24).py(16).gap(10).justify_end().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(this.button(t, "feedback-cancel", this.sent ? "Done" : "Cancel", () => this.close()))

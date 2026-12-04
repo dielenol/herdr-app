@@ -3,6 +3,9 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { hc, exec, run, theme, themes, fonts, updates, rebuildsOnLaunch, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
+import * as herdr from "herdr";
+
+const frameText = herdr.translateText ?? ((text) => text);
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -39,8 +42,8 @@ export default class Settings extends View {
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
     this.picking = null; // "font" | "ui_font" | "wsl" while its list is open
     this.filter = "";
-    this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
-    this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
+    this.fontInput = this.fontSearchInput();
+    this.fontInputLanguage = settings().language;
     this.renameInput = InputState.new();
     this.renameInput.on("focus", (_e, cx) => { this.renameFocused = true; cx.notify(); });
     this.renameInput.on("blur", (_e, cx) => { this.renameFocused = false; cx.notify(); });
@@ -194,7 +197,7 @@ export default class Settings extends View {
   }
 
   // One setting: what it is on the left, the control on the right.
-  row(t, title, about, control) {
+  row(t, title, about, control, { titleMode, aboutMode } = {}) {
     return h_flex()
       .w_full()
       .min_h(52)
@@ -209,8 +212,8 @@ export default class Settings extends View {
           .flex_basis(130)
           .min_w(0)
           .gap(3)
-          .child(div().text_size(13.5).text_color(t.foreground).child(title))
-          .when(Boolean(about), (el) => el.child(div().text_size(12).line_height("17px").text_color(t.muted).child(about))),
+          .child(div().text_size(13.5).text_color(t.foreground).child(title, titleMode))
+          .when(Boolean(about), (el) => el.child(div().text_size(12).line_height("17px").text_color(t.muted).child(about, aboutMode))),
       )
       .child(div().flex_none().max_w_full().child(control));
   }
@@ -319,6 +322,10 @@ export default class Settings extends View {
     return this.layoutTitles?.[name] || (Object.hasOwn(LOOKS, name) ? LOOKS[name] : name);
   }
 
+  layoutDisplayTitle(name, title) {
+    return Object.hasOwn(LOOKS, name) && LOOKS[name] === title ? frameText(title) : title;
+  }
+
   layoutThumbnail(t, name, height) {
     const preview = this.previews[name];
     return div().w_full().h(height).overflow_hidden()
@@ -329,8 +336,8 @@ export default class Settings extends View {
     return this.pickerTile(t, selected)
       .id(`st-l-${name}`)
       .role("button")
-      .accessibility_label(selected ? `${title}, in use` : title)
-      .tooltip(title)
+      .accessibility_label(selected ? frameText(`${title}, in use`) : title)
+      .tooltip(title, "verbatim")
       .on_click((_e, cx) => {
         run("layout.switch", { name });
         cx.notify();
@@ -346,13 +353,13 @@ export default class Settings extends View {
     const details = names.includes(current) ? names : [...names, current];
     if (details.join("\n") !== this.previewsOf) this.loadPreviews(details, cx);
     const others = names.filter((name) => name !== current);
-    const title = layout()?.title?.trim() || this.layoutTitle(current);
+    const title = this.layoutDisplayTitle(current, layout()?.title?.trim() || this.layoutTitle(current));
     const options = this.layoutOptionRows(t);
     const active = h_flex().w_full().px(16).py(14).gap(16).items_center().flex_wrap()
       .child(this.layoutTile(t, current, true, title).w(162).max_w_full().child(this.layoutThumbnail(t, current, 86)))
       .child(v_flex().flex_grow(1).flex_basis(125).min_w(0).gap(5)
         .child(h_flex().items_center().flex_wrap().gap(8)
-          .child(div().text_size(15).font_semibold().text_color(t.foreground).child(title))
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child(title, "verbatim"))
           .child(div().px(7).py(2).rounded(6).bg(t.hover).text_size(11).font_medium().text_color(t.accent).child("In use")))
         .when(!options, (el) => el.child(div().text_size(12).text_color(t.muted).child("This layout has no options."))));
     return v_flex().w_full().gap(26)
@@ -361,12 +368,12 @@ export default class Settings extends View {
         .child(this.heading(t, "Other layouts", others.length))
         .child(h_flex().w_full().flex_wrap().gap(6)
           .children(others.map((name) => {
-            const title = this.layoutTitle(name);
+            const title = this.layoutDisplayTitle(name, this.layoutTitle(name));
             return this.layoutTile(t, name, false, title)
               .w(98)
               .max_w_full()
               .child(this.layoutThumbnail(t, name, 50))
-              .child(div().w_full().truncate().text_size(12).text_color(t.muted).child(title));
+              .child(div().w_full().truncate().text_size(12).text_color(t.muted).child(title, "verbatim"));
           })))));
   }
 
@@ -377,7 +384,8 @@ export default class Settings extends View {
     if (!entries.length) return null;
 
     const name = shared("layout");
-    const title = shown.title?.trim() || this.layoutTitle(name);
+    const title = this.layoutDisplayTitle(name, shown.title?.trim() || this.layoutTitle(name));
+    const localizeOption = name === "main";
     const active = layoutOptions();
     const change = (key, edit, cx) => this.change((p) => {
       const layouts = p.layouts;
@@ -395,7 +403,7 @@ export default class Settings extends View {
     return v_flex()
       .w_full()
       .child(h_flex().px(16).pt(10).gap(8).flex_wrap().items_center()
-        .child(div().text_size(12).font_medium().text_color(t.muted).child(`${title} options`))
+        .child(div().text_size(12).font_medium().text_color(t.muted).child(frameText(`${title} options`), "verbatim"))
         .child(div().text_size(12).text_color(t.muted).child("Only affects this layout.")))
       .child(this.rows(t, entries.map(([key, option]) => {
         const id = `st-opt-${key}`;
@@ -403,20 +411,21 @@ export default class Settings extends View {
         const availability = Object.hasOwn(unavailable, key) ? unavailable[key] : null;
         const blocked = availability?.blocked ?? {};
         const missing = [...new Set(Object.values(blocked).flat())].join(", ");
-        const description = [option.description, missing && `Requires mod: ${missing}.`].filter(Boolean).join(" ");
+        const description = [option.description && (localizeOption ? frameText(option.description) : option.description), missing && frameText(`Requires mod: ${missing}.`)].filter(Boolean).join(" ");
+        const modes = { titleMode: localizeOption ? undefined : "verbatim", aboutMode: "verbatim" };
         const isSwitch = option.kind === "switch";
         const choose = (value, cx) => change(key, () => isSwitch ? value === "on" : value, cx);
         if (isSwitch && !availability) {
           const control = this.toggle(t, id, value, (_e, cx) => change(key, (saved) => !(typeof saved === "boolean" ? saved : option.default), cx));
-          return this.row(t, option.label, description, control);
+          return this.row(t, option.label, description, control, modes);
         }
         const choices = isSwitch ? [{ value: "off", label: "Off" }, { value: "on", label: "On" }] : option.choices;
-        const control = this.layoutOptionPicker(t, id, choices, availability ? availability.active : value, choose, blocked);
-        return this.row(t, option.label, description, control);
+        const control = this.layoutOptionPicker(t, id, choices, availability ? availability.active : value, choose, blocked, localizeOption || isSwitch);
+        return this.row(t, option.label, description, control, modes);
       })));
   }
 
-  layoutOptionPicker(t, id, choices, selected, choose, blocked) {
+  layoutOptionPicker(t, id, choices, selected, choose, blocked, localizeOption) {
     return h_flex()
       .max_w(256)
       .flex_wrap()
@@ -429,11 +438,12 @@ export default class Settings extends View {
       .children(
         choices.map(({ value, label }, index) => {
           const enabled = !Object.hasOwn(blocked, value);
+          const title = localizeOption ? frameText(label) : label;
           return div()
             .id(`${id}-${index}`)
             .max_w(240)
             .truncate()
-            .tooltip(label)
+            .tooltip(title, "verbatim")
             .px(12)
             .py(4)
             .rounded(6)
@@ -443,7 +453,7 @@ export default class Settings extends View {
             .when(enabled, (el) => el.cursor_pointer()
               .when(selected !== value, (el) => el.hover((s) => s.text_color(t.foreground)))
               .on_click((_e, cx) => choose(value, cx)))
-            .child(label);
+            .child(title, "verbatim");
         }),
       );
   }
@@ -535,7 +545,7 @@ export default class Settings extends View {
             .role("button")
             .accessibility_label(label)
             .aria_selected(on)
-            .tooltip(label)
+            .tooltip(label, "verbatim")
             .w(90)
             .on_click((_e, cx) => {
               run("app.theme", { name });
@@ -556,10 +566,16 @@ export default class Settings extends View {
                 .child(h_flex().gap(4).child(dot(c.accent)).child(dot(c.ansi1)).child(dot(c.ansi2)).child(dot(c.ansi3)).child(dot(c.ansi5))),
             )
             .child(
-              div().w_full().truncate().text_center().text_size(11).text_color(on ? t.foreground : t.muted).child(label),
+              div().w_full().truncate().text_center().text_size(11).text_color(on ? t.foreground : t.muted).child(label, "verbatim"),
             );
         }),
       );
+  }
+
+  fontSearchInput() {
+    const input = InputState.new({ placeholder: "Type to search fonts" });
+    input.on("change", (_e, cx) => { this.filter = input.value(); cx.notify(); });
+    return input;
   }
 
   // The font in use, written in itself; a click opens the list.
@@ -580,12 +596,18 @@ export default class Settings extends View {
       .on_click((_e, cx) => {
         this.picking = open ? null : which;
         this.filter = "";
+        const language = settings().language;
+        if (this.picking && language !== this.fontInputLanguage) {
+          this.fontInput.release();
+          this.fontInput = this.fontSearchInput();
+          this.fontInputLanguage = language;
+        }
         this.fontInput.set_value("");
         if (this.picking) this.fontInput.focus();
         else this.handle.focus();
         cx.notify();
       })
-      .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(family));
+      .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(family, "verbatim"));
     return Popup.new(`st-fp-${which}`, trigger)
       .when(open, (el) => el.content(this.fontList(t, which, def)));
   }
@@ -602,7 +624,7 @@ export default class Settings extends View {
       this.handle.focus();
       cx.notify();
     };
-    const item = (id, label, family, onClick) =>
+    const item = (id, label, family, onClick, mode) =>
       div()
         .id(id)
         .px(10)
@@ -611,7 +633,7 @@ export default class Settings extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(onClick)
-        .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(label, "verbatim"));
+        .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(label, mode));
     return v_flex()
       .id(`st-font-list-${which}`)
       .w(360)
@@ -642,7 +664,7 @@ export default class Settings extends View {
           .p(4)
           .overflow_y_scrollbar()
           .when(!q, (el) => el.child(item(`st-fd-${which}`, `Default (${def})`, def, (_e, cx) => choose(null, cx))))
-          .children(matches.map((f, i) => item(`st-fi-${which}-${i}`, f, f, (_e, cx) => choose(f, cx)))),
+          .children(matches.map((f, i) => item(`st-fi-${which}-${i}`, f, f, (_e, cx) => choose(f, cx), "verbatim"))),
       );
   }
 
@@ -727,6 +749,9 @@ export default class Settings extends View {
       const on = (this.person.option_as_alt ?? "auto") === value;
       return h_flex()
         .id(`st-option-${value}`)
+        .role("button")
+        .accessibility_label(frameText(label))
+        .aria_selected(on)
         .gap(10)
         .min_h(52)
         .px(16)
@@ -751,13 +776,13 @@ export default class Settings extends View {
     if (window()?.platform === "windows") {
       try {
         const w = await exec("wsl.exe", ["--list", "--quiet"]);
-        if (w.code !== 0) throw new Error(w.stderr || w.stdout || `wsl.exe exited with ${w.code}`);
+        if (w.code !== 0) throw new Error(w.stderr || w.stdout || frameText(`wsl.exe exited with ${w.code}`));
         this.wslListError = null;
         this.wslDistros = w.stdout
           .split(/\r?\n/)
           .map((s) => s.replace(/\0/g, "").trim())
           .filter((s, i, all) => s && !["docker-desktop", "docker-desktop-data"].includes(s.toLowerCase()) && all.findIndex((d) => d.toLowerCase() === s.toLowerCase()) === i);
-      } catch (e) { this.wslListError = `Couldn't list WSL distros: ${String(e)}`; }
+      } catch (e) { this.wslListError = frameText(`Couldn't list WSL distros: ${String(e?.message ?? e)}`); }
     }
     try {
       const r = await hc(["machine", "ls", "--json"]);
@@ -767,7 +792,7 @@ export default class Settings extends View {
       this.machineList = list.filter((m) => !m.temporary);
       this.machineError = null;
     } catch (e) {
-      this.machineError = String(e);
+      this.machineError = String(e?.message ?? e);
     } finally {
       this.machineLoading = false;
     }
@@ -795,7 +820,7 @@ export default class Settings extends View {
         if (action === "update") this.machineResults[machine] = { message, ok: true };
         else this.machineNotice = message;
       } catch (e) {
-        this.machineResults[machine] = { message: String(e), ok: false };
+        this.machineResults[machine] = { message: String(e?.message ?? e), ok: false };
       } finally {
         delete this.machineBusy[machine];
       }
@@ -826,6 +851,7 @@ export default class Settings extends View {
     const busy = this.machineBusy[m.name];
     const edit = this.machineEdit?.machine === m.name ? this.machineEdit : null;
     const state = String(m.state ?? "unknown").replace(/[_-]/g, " ");
+    const summary = [m.target, frameText(state), m.version ? `hc ${m.version}` : frameText("hc version unknown")].filter(Boolean).join(" · ");
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
     const controls = h_flex().max_w_full().flex_wrap().gap(6).items_center();
@@ -850,7 +876,7 @@ export default class Settings extends View {
         .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
         .child(v_flex().flex_grow(1).flex_basis(130).min_w(0).gap(3)
           .child(div().text_size(13.5).text_color(t.foreground).child(m.name, "verbatim"))
-          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`)))
+          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(summary, "verbatim")))
         .when(m.keeps_running_after_logout === false, el => el.child(div().id(`st-m-logout-${m.name}`)
           .text_color(t.blocked).cursor_pointer().tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_click(() => run("mod.open", { name: "machine-add" })).child("⚠")))
@@ -860,7 +886,7 @@ export default class Settings extends View {
       row.child(v_flex().gap(5)
         .child(div().text_size(12.5).text_color(t.blocked).child("needs a login: run"))
         .child(h_flex().gap(8).items_center()
-          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
+          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command, "verbatim"))
           .child(this.button(t, `st-m-login-copy-${m.name}`, this.copiedLogin === command ? "Copied" : "Copy", (_e, cx) => {
             cx.write_to_clipboard(command);
             this.copiedLogin = command;
@@ -968,7 +994,12 @@ export default class Settings extends View {
     const hasWsl = window()?.platform === "windows" && (this.wslDistros.length > 0 || Boolean(selectedWsl) || Boolean(activeWsl));
     const connected = Boolean(version);
     const pendingRestart = hasWsl && selectedWsl !== activeWsl;
-    const localAbout = `${activeWsl ? `WSL (${activeWsl}) · ` : ""}${connected || !hasWsl ? "Connected · " : ""}${version ? `hc ${version}` : "hc version unknown"}${pendingRestart ? ` · Restart to switch to ${selectedWsl ?? "Windows"}` : ""}`;
+    const localAbout = [
+      activeWsl && `WSL (${activeWsl})`,
+      (connected || !hasWsl) && frameText("Connected"),
+      version ? `hc ${version}` : frameText("hc version unknown"),
+      pendingRestart && frameText(`Restart to switch to ${selectedWsl ?? "Windows"}`),
+    ].filter(Boolean).join(" · ");
     const restartBtn = div()
       .id("st-wsl-restart")
       .px(12)
@@ -992,8 +1023,8 @@ export default class Settings extends View {
           .when(connected, (el) => el.child(statusDot))
       : statusDot;
     const rows = [
-      this.row(t, "This computer", localAbout, localControl).id("st-local-machine"),
-      ...(hasWsl && this.wslListError ? [this.row(t, "WSL", this.wslListError, div())] : []),
+      this.row(t, "This computer", localAbout, localControl, { aboutMode: "verbatim" }).id("st-local-machine"),
+      ...(hasWsl && this.wslListError ? [this.row(t, "WSL", this.wslListError, div(), { aboutMode: "verbatim" })] : []),
       ...(this.machineList ?? []).map((m) => this.machineRow(t, m, version)),
     ];
     const footer = v_flex().w_full().min_h(52).px(16).py(12).gap(8).justify_center()
@@ -1018,8 +1049,8 @@ export default class Settings extends View {
           "When an agent needs you, and when one finishes while you're not looking. A note shows in the corner either way.",
           this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
       ),
-      this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked"))),
-      this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done"))),
+      this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked")), { aboutMode: sounds.blocked ? "verbatim" : undefined }),
+      this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done")), { aboutMode: sounds.done ? "verbatim" : undefined }),
     ], "Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3.");
   }
 
@@ -1137,14 +1168,19 @@ export default class Settings extends View {
           .border_1()
           .border_color(t.border)
           .bg(t.background)
-          .children(lines.map((l) => div().font_family(DEFAULT_FONT).text_size(12).line_height("17px").text_color(t.muted).child(l || " "))),
+          .children(lines.map((l) => div().font_family(DEFAULT_FONT).text_size(12).line_height("17px").text_color(t.muted).child(l || " ", "verbatim"))),
       );
   }
 
   privacy(t) {
     const s = telemetry();
     const on = s ? s.setting : this.person.telemetry !== false;
-    const at = (secs) => new Date(secs * 1000).toLocaleString();
+    const at = (secs) => {
+      const d = new Date(secs * 1000);
+      if (settings().language !== "ko") return d.toLocaleString();
+      const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      return `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 ${time}`;
+    };
     const why = s?.off_because ? `Off for now: ${s.off_because} is set where Herdr started.` : null;
     const rows = [
       this.row(

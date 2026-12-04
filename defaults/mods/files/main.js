@@ -2,6 +2,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import * as herdr from "herdr";
+
+const translateText = herdr.translateText ?? ((text) => text);
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -202,7 +205,7 @@ export default class Files extends View {
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.marks = marks; this.error = null;
-      } catch (e) { if (this.current(context)) this.error = String(e); }
+      } catch (e) { if (this.current(context)) this.error = e instanceof Error ? e.message : String(e); }
       finally {
         if (this.context === context) this.loading = false;
         cx.notify();
@@ -223,7 +226,7 @@ export default class Files extends View {
         this.pending.add(path);
         cx.spawn(async cx => {
           try { await this.loadFolder(path, context); }
-          catch (e) { if (this.current(context)) this.error = String(e); }
+          catch (e) { if (this.current(context)) this.error = e instanceof Error ? e.message : String(e); }
           finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
         });
       }
@@ -243,7 +246,7 @@ export default class Files extends View {
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
-          value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
+          value: text.length > 400000 ? text.slice(0, 400000) + "\n" + translateText("… (file truncated)") : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }

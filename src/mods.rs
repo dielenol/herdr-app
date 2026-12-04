@@ -1351,6 +1351,7 @@ fn settings_frame_declarations() -> String {
 }
 
 const PALETTE_TEXT_DECLARATION: &str = "export function paletteText(text: string): string;";
+const TRANSLATE_TEXT_DECLARATION: &str = "export function translateText(text: string): string;";
 
 fn module(inst: Instance, copy: u64) -> HostModule {
     let reads = Rc::new(RefCell::new(LiveReads::default()));
@@ -1432,7 +1433,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("feedbackPickImages", move |_| {
             if !feedback_frame { return Err(HostError::new("feedback screenshots are frame-only")); }
             let picked = herdr_shell::with_current_app(|cx| cx.prompt_for_paths(gpui::PathPromptOptions {
-                files: true, directories: false, multiple: true, prompt: Some("Add".into()),
+                files: true, directories: false, multiple: true, prompt: Some(herdr_shell::translate_text("Add").into()),
             })).ok_or_else(|| HostError::new("no window to pick from"))?;
             Ok(async move {
                 let paths = picked.await.ok().and_then(Result::ok).flatten().unwrap_or_default();
@@ -1626,8 +1627,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let rx = commands.clone();
             Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("herdr-app is shutting down")) })
         });
-    if settings_frame {
-        module
+    let (module, mut declarations) = if settings_frame {
+        let module = module
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
             .function("rebuildsOnLaunch", |_| {
                 #[cfg(target_os = "macos")]
@@ -1635,15 +1636,26 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 #[cfg(not(target_os = "macos"))]
                 let rebuilds = false;
                 Ok(HostValue::Bool(rebuilds))
-            })
-            .declarations(settings_frame_declarations())
+            });
+        (module, settings_frame_declarations())
     } else if inst.name == "frame-palette" {
-        module
-            .function("paletteText", |a| Ok(herdr_shell::translate_text(a.string(0)?).into()))
-            .declarations(format!("{DECLARATIONS}\n{PALETTE_TEXT_DECLARATION}"))
+        let module = module.function("paletteText", |a| Ok(herdr_shell::translate_text(a.string(0)?).into()));
+        (module, format!("{DECLARATIONS}\n{PALETTE_TEXT_DECLARATION}"))
     } else {
-        module.declarations(DECLARATIONS)
-    }
+        (module, DECLARATIONS.to_owned())
+    };
+    let module = if matches!(
+        inst.name.as_str(),
+        "frame-settings" | "frame-welcome" | "frame-whatsnew"
+            | "machine-add" | "help" | "files" | "changes" | "sheet-tabs" | "win98"
+    ) {
+        declarations.push('\n');
+        declarations.push_str(TRANSLATE_TEXT_DECLARATION);
+        module.function("translateText", |a| Ok(herdr_shell::translate_text(a.string(0)?).into()))
+    } else {
+        module
+    };
+    module.declarations(declarations)
 }
 
 /// The runtime's base layer, themed from settings.json.

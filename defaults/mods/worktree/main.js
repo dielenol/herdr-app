@@ -178,7 +178,7 @@ export default class Worktree extends View {
         this.handle.focus();
         if (props().action !== "remove") cx.timer.after(100, () => this.input.focus());
         if (props().branch) await this.work(cx);
-      } catch (error) { this.repo = null; this.error = String(error); cx.notify(); }
+      } catch (error) { this.repo = null; this.error = error instanceof Error ? error.message : String(error); cx.notify(); }
     });
   }
 
@@ -203,7 +203,7 @@ export default class Worktree extends View {
     this.error = "";
     cx.notify();
     try { this.error = remove ? await this.remove(cx) : await this.create(); }
-    catch (error) { this.error = String(error); }
+    catch (error) { this.error = error instanceof Error ? error.message : String(error); }
     this.busy = false;
     if (!this.error) this.close();
     cx.notify();
@@ -314,7 +314,7 @@ export default class Worktree extends View {
             .when(Boolean(there), (el) => el.child(div().flex_none().text_size(11).text_color(t.accent).child("open")))
             .when(!there && c.at > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(ago(c.at)))),
         )
-        .child(div().truncate().text_size(11.5).text_color(t.dim).child(tilde(c.path, this.userHome ?? "")));
+        .child(div().truncate().text_size(11.5).text_color(t.dim).child(tilde(c.path, this.userHome ?? ""), "verbatim"));
     };
     const count = rows.length === all.length ? `${all.length} checkouts` : `${rows.length}/${all.length} checkouts`;
     return v_flex()
@@ -358,7 +358,7 @@ export default class Worktree extends View {
     const remove = props()?.action === "remove";
     const s = this.space();
     const r = this.repo;
-    const title = remove ? `Remove worktree ${s?.name ?? ""}?` : `New worktree${r ? ` of ${r.name}` : ""}`;
+    const title = remove ? (s?.name ? `Remove worktree ${s.name}?` : "Remove worktree?") : r ? `New worktree of ${r.name}` : "New worktree";
     const detail =
       r === undefined
         ? "…"

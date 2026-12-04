@@ -5,7 +5,7 @@
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, closeOverlay, setShared, shared } from "herdr";
-import { C, ASSETS, MENU, unit, root, bevel, label, icon, perform, openMenu, etch, scale, gradient } from "./kit.js";
+import { C, ASSETS, MENU, unit, root, bevel, label, menuLabel, icon, perform, openMenu, etch, scale, gradient } from "./kit.js";
 
 function openMenus() {
   return shared("win98.menus") ?? [];
@@ -122,7 +122,12 @@ export default class Menu {
       default: {
         // An access key picks its item.
         const ch = (e.key_char ?? e.key ?? "").toLowerCase();
-        const i = items.findIndex((it) => !it.sep && (it.label ?? "").toLowerCase().includes("&" + ch));
+        const i = items.findIndex((it) => {
+          if (it.sep || !ch) return false;
+          const key = `&${ch}`;
+          const source = (it.label ?? "").toLowerCase();
+          return it.verbatim ? it.numbered && source.startsWith(key) : source.includes(key);
+        });
         if (i < 0) return;
         this.at = i;
         if (items[i].sub) this.openSub(i, null);
@@ -170,7 +175,7 @@ export default class Menu {
         } else this.choose(it);
       })
       .child(lead)
-      .child(div().flex_1().min_w(0).child(label(it.label, { bold: it.bold })))
+      .child(div().flex_1().min_w(0).child(label(menuLabel(it), { bold: it.bold, verbatim: true, noAccess: it.verbatim && !it.numbered })))
       .when(Boolean(it.shortcut), (el) => el.child(div().flex_none().pl(u(16)).child(it.shortcut)))
       .child(
         div()

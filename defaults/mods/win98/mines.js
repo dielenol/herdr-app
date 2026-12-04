@@ -1,7 +1,7 @@
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, setShared } from "herdr";
-import { unit, root, C, bevel, button, win, icon, label, own, apps, setApp, openMenu, openDialog, sfx, ASSETS } from "./kit.js";
+import { unit, root, C, bevel, button, win, icon, label, own, apps, setApp, openMenu, openDialog, sfx, ASSETS, translateText } from "./kit.js";
 
 const LEVELS = { beginner: [9, 9, 10], intermediate: [16, 16, 40], expert: [30, 16, 99] };
 const COLORS = [C.face, "#0000ff", "#008000", "#ff0000", "#000080", "#800000", "#008080", "#000000", "#808080"];
@@ -119,7 +119,7 @@ export default class Mines {
       if (cmd === "marks" && !this.options.marks) this.cells.forEach((c) => { if (c.mark === 2) c.mark = 0; });
       this.save();
     } else if (cmd === "exit") { setApp("mines", null); this.reset(); }
-    else if (cmd === "best") openDialog("message", { title: "Fastest Mine Sweepers", text: ["Beginner", "Intermediate", "Expert"].map((s) => `${s}: ${this.options.best[s.toLowerCase()] ?? 999} seconds`).join("\n") });
+    else if (cmd === "best") openDialog("message", { title: "Fastest Mine Sweepers", text: ["Beginner", "Intermediate", "Expert"].map((s) => translateText(`${s}: ${this.options.best[s.toLowerCase()] ?? 999} seconds`)).join("\n") });
   }
 
   menuItems(help) {

@@ -20,14 +20,14 @@ type Answer<T> = T & { wait?: Promise<void>; fail?: boolean };
 // The panel on a machine with git repos /repo-a and /repo-b; any other folder is not a repo.
 // Each git status in a repo, and each read of a file, takes the next answer queued for it, after its
 // wait; without one, a repo has one untracked file (a.txt, b.txt) and a file reads "text".
-async function panel(statuses: Record<string, Answer<{ files: string[] }>[]> = {}, reads: Record<string, Answer<{ text: string }>[]> = {}, both = false, startDelay = 50) {
+async function panel(statuses: Record<string, Answer<{ files: string[] }>[]> = {}, reads: Record<string, Answer<{ text: string }>[]> = {}, both = false, startDelay = 50, translateText?: (text: string) => string) {
   const at = { cwd: "/repo-a", active: true };
   const directoryEntries = new Set(["a.txt"]);
   const asked: string[] = [], vm = {};
   let now = 1;
   const sleepers: { at: number, wake: () => void }[] = [];
   const watches = new Set<(paths: string[]) => void>();
-  const define = (source: string) => new Function("View", "InputState", "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder", "window", "globalThis", "Date",
+  const define = (source: string) => new Function("View", "InputState", "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder", "window", "globalThis", "Date", "herdr",
     source.replace(/^import .*;\n/gm, "").replace("export default class", "return class"))(
     class {},
     { new: () => ({ on() {}, value: () => "", set_value() {} }) },
@@ -57,7 +57,7 @@ async function panel(statuses: Record<string, Answer<{ files: string[] }>[]> = {
       const promise = new Promise<string[]>(resolve => { deliver = resolve; watches.add(resolve); });
       return Object.assign(promise, { cancel() { watches.delete(deliver); deliver([]); } });
     },
-    () => ({ active: at.active }), vm, { now: () => now },
+    () => ({ active: at.active }), vm, { now: () => now }, { translateText },
   );
   const Changes = define(source), view = new Changes();
   const ticks: ((cx: unknown) => void)[] = [];
@@ -114,6 +114,17 @@ test.each([
 ])("Changes leaves horizontal room for %s", async (_name, text, columns) => {
   const h = await panel({}, { "/repo-a/a.txt": [{ text }] });
   expect(h.view.longest).toBeGreaterThanOrEqual(columns);
+});
+
+test("Changes translates its generated truncation marker without translating source lines", async () => {
+  const content = "Changes " + "x".repeat(5000);
+  const translated: string[] = [];
+  const h = await panel({}, { "/repo-a/a.txt": [{ text: content }] }, false, 50, (text) => {
+    translated.push(text);
+    return "… (줄 잘림)";
+  });
+  expect(h.preview()).toEqual(["@@ -0,0 +1,1 @@", content.slice(0, 3999) + "… (줄 잘림)"]);
+  expect(translated).toEqual(["… (line truncated)"]);
 });
 
 test("Changes follows a space switch while the last repo's preview never finishes", async () => {

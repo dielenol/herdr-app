@@ -18,8 +18,8 @@ const directory = loadDirectory(
 
 test("Files previews guest files under / without constructing a UNC path", async () => {
   const reads: string[] = [];
-  const Files = new Function("View", "readTextFile", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
-    class {}, async (path: string) => { reads.push(path); return null; },
+  const Files = new Function("View", "readTextFile", "herdr", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, async (path: string) => { reads.push(path); return null; }, {},
   );
   const files = new Files();
   files.root = "/";
@@ -28,6 +28,24 @@ test("Files previews guest files under / without constructing a UNC path", async
   files.show("etc/hosts", { spawn: (f: (cx: { notify(): void }) => Promise<void>) => { pending = f({ notify() {} }); } });
   await pending;
   expect(reads).toEqual(["/etc/hosts"]);
+});
+
+test("Files translates only the truncation marker in the editor buffer", async () => {
+  const prefix = "Files\nChanges\n".padEnd(400000, "x");
+  const translated: string[] = [];
+  const Files = new Function("View", "readTextFile", "theme", "EditorState", "herdr",
+    `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, async () => prefix + "discarded", () => ({}), { new: (value: unknown) => value },
+    { translateText: (text: string) => { translated.push(text); return "… (파일 잘림)"; } },
+  );
+  const files = new Files();
+  files.root = "/repo";
+  files.current = () => true;
+  let pending: Promise<void> | undefined;
+  files.show("Files", { spawn: (f: (cx: { notify(): void }) => Promise<void>) => { pending = f({ notify() {} }); } });
+  await pending;
+  expect(files.code.value).toBe(prefix + "\n… (파일 잘림)");
+  expect(translated).toEqual(["… (file truncated)"]);
 });
 
 test("Files retries a remote Windows directory with PowerShell on that machine", async () => {

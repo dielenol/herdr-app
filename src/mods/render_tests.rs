@@ -197,7 +197,9 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
-    module = module.function("paletteText", |a| Ok(a.string(0)?.to_owned().into()));
+    module = module
+        .function("paletteText", |a| Ok(a.string(0)?.to_owned().into()))
+        .function("translateText", |a| Ok(a.string(0)?.to_owned().into()));
     module = module.function("feedbackPreview", |a| {
         Ok(to_host(
             &json!({"available":true,"body":{"message":a.string(0)?,"email":a.string(1)?}}),
@@ -299,7 +301,7 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
     } else {
         DECLARATIONS.to_owned()
     };
-    module.declarations(format!("{declarations}\n{}", super::PALETTE_TEXT_DECLARATION))
+    module.declarations(format!("{declarations}\n{}\n{}", super::PALETTE_TEXT_DECLARATION, super::TRANSLATE_TEXT_DECLARATION))
 }
 
 #[gpui::test]
@@ -1169,7 +1171,7 @@ fn theme_tiles_show_the_full_name_on_hover(cx: &mut TestAppContext) {
     values.insert("settings".into(), settings);
     let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
     let tile = tree.lines().find(|l| l.contains(&format!("st-t-{long}"))).unwrap();
-    assert!(tile.contains(":tooltip[Str(\"Catppuccin Macchiato\")]"), "the tooltip should show the full title-cased theme name: {tile}");
+    assert!(tile.contains(r#":tooltip[Str("Catppuccin Macchiato"), Str("verbatim")]"#), "the tooltip should preserve the full title-cased theme name: {tile}");
 }
 
 #[gpui::test]

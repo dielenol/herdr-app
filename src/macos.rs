@@ -71,7 +71,13 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>, language: &str) -> 
     let item = |title, id| command(label(title), id);
     let layout_items = layouts
         .iter()
-        .map(|name| command(name.clone(), &format!("layout.switch:{name}")).checked(Some(name.as_str()) == shown))
+        .map(|name| {
+            let title = match name.as_str() {
+                "main" | "terminals" | "win98" => crate::i18n::native_menu_label(language, name),
+                custom => custom,
+            };
+            command(title.to_owned(), &format!("layout.switch:{name}")).checked(Some(name.as_str()) == shown)
+        })
         .chain([MenuItem::separator(), item("Next Layout", "layout.switch")]);
     vec![
         Menu::new("Herdr").items([
@@ -260,5 +266,18 @@ mod tests {
             })
             .collect();
         assert_eq!(checked, ["terminals"]);
+    }
+
+    #[test]
+    fn korean_layout_labels_keep_the_underlying_layout_ids() {
+        let names = ["main", "terminals", "win98", "My Layout"].map(str::to_owned);
+        let korean = menus(&names, Some("terminals"), "ko");
+        let MenuItem::Submenu(submenu) = &korean[3].items[0] else { panic!("layout menu") };
+        for (index, expected) in ["Herdr (기본)", "터미널", "Herdr 98", "My Layout"].iter().enumerate() {
+            let MenuItem::Action { name, action, checked, .. } = &submenu.items[index] else { panic!("layout item") };
+            assert_eq!(name.as_ref(), *expected);
+            assert_eq!(*checked, index == 1);
+            assert_eq!(action.as_any().downcast_ref::<ShellAction>().unwrap().id(), format!("layout.switch:{}", names[index]));
+        }
     }
 }

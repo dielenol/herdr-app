@@ -211,7 +211,13 @@ export default class Picker extends View {
           .child(div().w(12).child("+"))
           .child(label);
       }
-      const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
+      const who = h_flex().text_size(11).text_color(t.dim);
+      for (const [index, a] of r.mine.entries()) {
+        if (index > 0) who.child(" · ");
+        const name = a.program?.name;
+        who.child(div().child(name ?? "agent", name == null ? undefined : "verbatim"));
+      }
+      if (r.team) who.child(`  +${r.team}`);
       const here = r.w.active && r.ctx.active;
       return h_flex()
         .id(`pk-${r.ctx.id}`)
@@ -229,7 +235,7 @@ export default class Picker extends View {
         .child(div().flex_1().truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.ctx.name, "verbatim"))
         .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).text_color(t.blocked).child("needs you")))
         .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("finished")))
-        .child(div().text_size(11).text_color(t.dim).child(who + (r.team ? `  +${r.team}` : ""), "verbatim"));
+        .child(who);
     };
 
     return v_flex()

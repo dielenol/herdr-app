@@ -1,7 +1,7 @@
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, setShared, props, openOverlay, closeOverlay } from "herdr";
-import { unit, scale, root, win, icon, own, button, label, bevel, well, apps, setApp, openMenu, openDialog, sfx } from "./kit.js";
+import { unit, scale, root, win, icon, own, button, label, bevel, well, apps, setApp, openMenu, openDialog, sfx, translateText } from "./kit.js";
 
 const W = 596, H = 355, CW = 71, CH = 96;
 const rank = c => c % 13 + 1;
@@ -144,7 +144,7 @@ export default class Solitaire {
   }
   dialogView(u, cx) {
     const kind = this.dialog, p = props();
-    const choice = (text, selected, fn) => own(div().id(`sol-opt-${text}`).py(u(5)).child(`${selected ? "◉" : "○"}  ${text}`).on_click(fn));
+    const choice = (text, selected, fn) => own(div().id(`sol-opt-${text}`).py(u(5)).child(`${selected ? "◉" : "○"}  ${translateText(text)}`, "verbatim").on_click(fn));
     let body = v_flex().p(u(15)).gap(u(4));
     if (kind === "options") {
       body.child(div().font_weight(700).child("Draw"));

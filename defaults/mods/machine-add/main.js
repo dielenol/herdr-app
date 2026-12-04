@@ -9,6 +9,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { hc, exec, home, readTextFile, theme, props, closeOverlay } from "herdr";
+import * as herdr from "herdr";
+
+const translateText = herdr.translateText ?? ((text) => text);
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 const shellArg = (target) => /^[a-z0-9_@%+=:,./-]+$/i.test(target) ? target : "'" + target.replace(/'/g, "'\\''") + "'";
@@ -167,7 +170,7 @@ export default class MachineAdd extends View {
         .child("The server ends your programs when your last login closes, for example when your laptop sleeps."))
       .child(div().text_size(12.5).text_color(t.muted).child(`Run this on ${m.name} once:`))
       .child(h_flex().gap(8).items_center()
-        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(command))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(command, "verbatim"))
         .child(div().id(`ma-logout-copy-${m.name}`).px(10).py(4).rounded(6).bg(t.raised).text_color(t.foreground)
           .text_size(12).cursor_pointer().hover(s => s.bg(t.hover))
           .on_click((_e, cx) => { cx.write_to_clipboard(command); this.copiedCommand = command; cx.notify(); })
@@ -193,7 +196,7 @@ export default class MachineAdd extends View {
           .text_color(t.muted)
           .child("macOS asks on the Mac's own screen before an agent reads Desktop, Documents or Downloads, and waits until someone answers. Give herdr-core Full Disk Access there and it never asks again: in the list, press + and pick this file:"),
       )
-      .child(div().px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.border).text_size(12).text_color(t.foreground).child(mac.core))
+      .child(div().px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.border).text_size(12).text_color(t.foreground).child(mac.core, "verbatim"))
       .child(
         h_flex()
           .gap(8)
@@ -232,7 +235,10 @@ export default class MachineAdd extends View {
   }
 
   message(t, target) {
-    const text = String(this.state[target]).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const message = this.state[target];
+    const display = this.pending.has(target) || message === "it didn't answer" || message === "it didn't work"
+      ? translateText(message) : message;
+    const text = display.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const command = `hc machine add ${shellArg(target)}`;
     return v_flex().gap(5)
       .child(div().text_size(12).text_color(t.blocked).child(TextView.html(`ma-message-${target}`, `<span>${text}</span>`).selectable(true)))
@@ -243,7 +249,7 @@ export default class MachineAdd extends View {
         .child(this.copiedCommand === command ? "Copied" : "Copy"))));
   }
 
-  row(t, target, label, sub) {
+  row(t, target, label, sub, subIsAliasNote = false) {
     const st = this.state[target];
     const done = this.isAdded(target);
     const machine = this.added.find(m => m.target === target || m.name === target || m.host === target);
@@ -281,8 +287,8 @@ export default class MachineAdd extends View {
           .hover((s) => s.bg(t.hover))
           .when(idle, (el) => el.cursor_pointer().on_click((_e, cx) => this.add(target, cx)))
           .child(svg(I("server")).size(15).text_color(t.muted))
-          .child(div().flex_none().text_size(13).text_color(t.foreground).child(label))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(sub ?? ""))
+          .child(div().flex_none().text_size(13).text_color(t.foreground).child(label, "verbatim"))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(sub ?? "", subIsAliasNote ? undefined : "verbatim"))
           .child(right),
       )
       .when(typeof st === "string" && st !== "adding", (el) => el.child(div().px(35).pb(6).child(this.message(t, target))))
@@ -322,7 +328,11 @@ export default class MachineAdd extends View {
           .children(
             this.hosts === null
               ? [div().px(10).py(8).text_size(12.5).text_color(t.dim).child("Reading ~/.ssh/config…")]
-              : hosts.filter(h => !this.isAdded(h.alias)).map((h) => this.row(t, h.alias, h.alias, [h.user, h.hostname].filter(Boolean).join("@") || (h.aliases.length ? `also ${h.aliases.join(", ")}` : ""))),
+              : hosts.filter(h => !this.isAdded(h.alias)).map((h) => {
+                  const address = [h.user, h.hostname].filter(Boolean).join("@");
+                  const showAliases = !address && h.aliases.length > 0;
+                  return this.row(t, h.alias, h.alias, showAliases ? `also ${h.aliases.join(", ")}` : address, showAliases);
+                }),
           ),
       )
       .when(this.added.length > 0, el => el.child(v_flex().id("ma-added").max_h(280).min_h(0).overflow_y_scroll()

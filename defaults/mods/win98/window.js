@@ -5,13 +5,13 @@
 
 import { div } from "gpui-kit";
 import { panes, props, run, home } from "herdr";
-import { C, unit, root, titleBar, programIcon, icon, dosPath, openMenu } from "./kit.js";
+import { C, unit, root, titleBar, programIcon, icon, dosPath, openMenu, translateText } from "./kit.js";
 
 export function paneTitle(p) {
   if (!p) return "";
   if (p.mod) return p.title || p.mod;
   const prog = p.program;
-  if (!prog || prog.shell) return `DOS Prompt - ${dosPath(p.cwd, home())}`;
+  if (!prog || prog.shell) return translateText(`DOS Prompt - ${dosPath(p.cwd, home())}`);
   const t = (p.title ?? "").trim();
   return t && t !== prog.name ? `${prog.name} - ${t}` : `${prog.name} - ${dosPath(p.cwd, home())}`;
 }
@@ -40,6 +40,7 @@ export default class PaneWindow {
       id: `pw-${id}`,
       fill: true,
       title: paneTitle(p),
+      verbatimTitle: true,
       active,
       icon: p?.mod ? icon(u, "programs", 16) : programIcon(u, p?.program, 16),
       controls: [

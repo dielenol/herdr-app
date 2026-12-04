@@ -8,6 +8,7 @@
 import { div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { settings, shared, setShared, playSound, run, layout, openOverlay, closeOverlay, exec, window as appWindow } from "herdr";
+import * as herdr from "herdr";
 
 export const C = {
   face: "#c0c0c0",
@@ -52,26 +53,45 @@ export function unit() {
 
 // ---- text
 
+export const translateText = herdr.translateText ?? ((text) => text);
+
+/** Translate the whole message before separating the lines. */
+export function lines(text) {
+  return translateText(String(text ?? ""))
+    .split("\n")
+    .map((line) => div().child(line || " ", "verbatim"));
+}
+
 /** A label in the Win98 font. `&File` underlines the F (its access key). */
 export function label(text, o = {}) {
-  const s = String(text ?? "");
+  const source = String(text ?? "");
+  const s = o.verbatim ? source : translateText(source);
   const amp = o.noAccess ? -1 : s.indexOf("&");
   let el;
   if (amp >= 0 && amp < s.length - 1) {
     el = h_flex().flex_none();
-    if (amp > 0) el = el.child(div().child(s.slice(0, amp)));
-    el = el.child(div().underline().child(s[amp + 1]));
-    if (amp + 2 < s.length) el = el.child(div().child(s.slice(amp + 2)));
+    if (amp > 0) el = el.child(div().child(s.slice(0, amp), "verbatim"));
+    el = el.child(div().underline().child(s[amp + 1], "verbatim"));
+    if (amp + 2 < s.length) el = el.child(div().child(s.slice(amp + 2), "verbatim"));
   } else {
-    el = div().child(s);
+    el = div().child(s, "verbatim");
   }
   if (o.bold) el = el.font_weight(700);
   if (o.color) el = el.text_color(o.color);
   return el;
 }
 
-export function plain(text) {
-  return String(text ?? "").replace(/&(.)/, "$1");
+export function koreanLocale() {
+  return settings()?.language === "ko";
+}
+
+export const KOREAN_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+
+export function koreanTime(date, seconds = false) {
+  const hour = date.getHours();
+  const minute = String(date.getMinutes()).padStart(2, "0");
+  const second = String(date.getSeconds()).padStart(2, "0");
+  return `${hour < 12 ? "오전" : "오후"} ${hour % 12 || 12}:${minute}${seconds ? `:${second}` : ""}`;
 }
 
 /** The root of every role: Win98 font, size and text color. */
@@ -160,7 +180,7 @@ export function button(u, id, content, onClick, o = {}) {
   if (o.w) b = b.w(u(o.w));
   if (o.minW) b = b.min_w(u(o.minW));
   if (o.h) b = b.h(u(o.h));
-  if (o.tooltip) b = b.tooltip(o.tooltip);
+  if (o.tooltip) b = b.tooltip(o.tooltip, o.verbatimTooltip ? "verbatim" : undefined);
   b = b.on_mouse_down("left", (e, cx) => {
     cx.stop_propagation();
     o.onDown?.(e, cx);
@@ -272,7 +292,7 @@ export function titleBar(u, o) {
         .truncate()
         .font_weight(700)
         .text_color(active ? C.title : C.inactiveText)
-        .child(o.title ?? ""),
+        .child(o.title ?? "", o.verbatimTitle ? "verbatim" : undefined),
     )
     .child(div().relative().child(row));
   if (o.onDouble || o.onClick)
@@ -322,6 +342,10 @@ export function well(u, content, o = {}) {
 // Menu metrics in Win98 px; the menu role draws exactly these.
 export const MENU = { row: 18, startRow: 34, sep: 9, frame: 3, banner: 21 };
 
+export function menuLabel(item) {
+  return item.verbatim ? String(item.label ?? "") : translateText(String(item.label ?? ""));
+}
+
 /** A menu's size in Win98 px. */
 export function menuSize(items, start = false) {
   let rows = 0;
@@ -334,11 +358,15 @@ export function menuSize(items, start = false) {
       continue;
     }
     rows++;
-    longest = Math.max(longest, plain(it.label).length);
+    const label = menuLabel(it);
+    const visible = it.verbatim && !it.numbered ? label : label.replace(/&(.)/, "$1");
+    // The fallback Korean font has wider glyphs than the pixel Latin font.
+    const width = visible.length * 6 + (visible.match(/[가-힣]/g)?.length ?? 0) * 5;
+    longest = Math.max(longest, width);
     keys = Math.max(keys, (it.shortcut ?? "").length);
   }
   const row = start ? MENU.startRow : MENU.row;
-  const w = start ? Math.max(180, MENU.banner + 48 + longest * 6 + 24) : Math.max(120, 28 + longest * 6 + (keys ? keys * 6 + 24 : 0) + 20);
+  const w = start ? Math.max(180, MENU.banner + 48 + longest + 24) : Math.max(120, 28 + longest + (keys ? keys * 6 + 24 : 0) + 20);
   const h = rows * row + seps * MENU.sep + MENU.frame * 2;
   return { w, h };
 }

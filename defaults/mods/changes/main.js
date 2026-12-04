@@ -1,6 +1,9 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import * as herdr from "herdr";
+
+const translateText = herdr.translateText ?? ((text) => text);
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -248,7 +251,10 @@ export default class Changes extends View {
       notice = first < 0;
       lines = notice ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
     }
-    if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), { notice });
+    if (this.current(context) && this.open === path) {
+      const truncated = translateText("… (line truncated)");
+      this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + truncated : line), { notice });
+    }
   }
 
   setLines(lines, { notice = false } = {}) {

@@ -5,15 +5,19 @@ import { join } from "node:path";
 
 const source = await readFile(new URL("../defaults/mods/machine-add/main.js", import.meta.url), "utf8");
 
-function setup(result: any) {
+function setup(result: any, translateText?: (text: string) => string) {
   const calls: string[][] = [];
   const overlays: unknown[] = [];
   const machines: any[] = [];
   const probes: unknown[] = [];
   const timers: ((cx: any) => void)[] = [];
+  const renderedHtml: string[] = [];
+  const element: any = new Proxy({}, { get: () => () => element });
   let task: Promise<void>;
   const values = {
-    View: class {}, div() {}, svg() {}, TextView: {}, v_flex() {}, h_flex() {},
+    View: class {}, div: () => element, svg() {}, v_flex: () => element, h_flex: () => element,
+    TextView: { html(_id: string, text: string) { renderedHtml.push(text); return element; } },
+    herdr: { translateText },
     InputState: { new: () => ({ on() {}, focus() {}, set_value() {} }) }, Input: {},
     home: () => "/home/test", readTextFile: async () => null,
     theme() {}, props: () => ({}), closeOverlay() {},
@@ -39,7 +43,7 @@ function setup(result: any) {
   };
   view.init({}, cx);
   return {
-    view, calls, overlays, machines, probes,
+    view, calls, overlays, machines, probes, renderedHtml,
     async add(target = "my-host") {
       await task;
       view.typed = target;
@@ -49,6 +53,21 @@ function setup(result: any) {
     async poll() { timers.forEach((fn) => fn(cx)); await task; },
   };
 }
+
+test("selectable connection guidance is translated before escaping, and external errors stay untouched", async () => {
+  const target = "box<&>";
+  const translateText = (text: string) => text.includes("Couldn't add")
+    ? `연결하려면 ${target}에서 설정하세요.` : "unexpected translation";
+  const guidance = setup({ code: 1, stdout: JSON.stringify({ error: { kind: "host_key" } }) }, translateText);
+  await guidance.add(target);
+  guidance.view.message({}, target);
+  expect(guidance.renderedHtml).toEqual(["<span>연결하려면 box&lt;&amp;&gt;에서 설정하세요.</span>"]);
+
+  const direct = setup({ code: 1, stdout: JSON.stringify({ error: { kind: "other", message: "backend <error>" } }) }, translateText);
+  await direct.add(target);
+  direct.view.message({}, target);
+  expect(direct.renderedHtml).toEqual(["<span>backend &lt;error&gt;</span>"]);
+});
 
 for (const kind of ["hc_missing", "incompatible", "login_needed", "auth_failed", "host_key"]) {
   test(`${kind} gives terminal instructions without starting a terminal`, async () => {
@@ -138,6 +157,7 @@ async function hostsUnder(prefix: string) {
     await writeFile(join(home, ".ssh", "config.d", "b-lab"), "Host lab\n");
     const values = {
       View: class {}, div() {}, svg() {}, TextView: {}, v_flex() {}, h_flex() {}, InputState: {}, Input: {},
+      herdr: {},
       hc() {}, theme() {}, props: () => ({}), closeOverlay() {}, openOverlay() {},
       home: () => home,
       readTextFile: (file: string) => readFile(file, "utf8"),

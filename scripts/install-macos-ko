@@ -26,7 +26,8 @@ HOME = Path.home()
 APP = Path("/Applications") / f"{NAME}.app"
 # An existing per-user installation keeps updating its own bundle.
 user_bundle = HOME / "Applications" / APP.name
-if SCRIPT == user_bundle / "Contents/Resources/herdr-ko.py":
+user_installer = user_bundle / "Contents/Resources/herdr-ko.py"
+if not user_bundle.is_symlink() and user_installer.is_file() and user_installer.samefile(SCRIPT):
     APP = user_bundle
 APP_HOME = HOME / ".config/herdr-app-ko"
 STATE = APP_HOME / "updater"
@@ -142,6 +143,10 @@ def install_bundle(source, binary, version, config):
             "CFBundleIdentifier": BUNDLE_ID,
             "CFBundleName": NAME,
             "CFBundleDisplayName": NAME,
+            # AppKit chooses its Edit, Window and Help menu strings from the
+            # main bundle's supported languages, independently of Herdr's UI.
+            "CFBundleDevelopmentRegion": "ko",
+            "CFBundleLocalizations": ["ko", "en"],
             "CFBundleIconFile": "Herdr",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": version,
@@ -156,6 +161,7 @@ def install_bundle(source, binary, version, config):
             plistlib.dump(plist, info)
         run("/usr/bin/codesign", "--force", "--sign", "-", staged)
         verify_bundle(staged)
+        run(executable, "--check-korean-build", timeout=20)
         try:
             with (APP_HOME / "settings.json").open("x", encoding="utf-8") as settings:
                 settings.write('{"language":"ko"}\n')

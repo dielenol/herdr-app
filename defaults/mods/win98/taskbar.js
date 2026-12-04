@@ -8,7 +8,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { spaces, panes, agents, run, shared, setShared, nextCommand, exec, layouts, home, settings, openOverlay, closeOverlay } from "herdr";
 import {
   C, ASSETS, unit, root, bevel, button, etch, grip, icon, programIcon, sfx, apps, setApp, label, own,
-  fitLayout, openMenu, openDialog, dither, perform,
+  fitLayout, openMenu, openDialog, dither, perform, translateText, koreanLocale, koreanTime, KOREAN_WEEKDAYS,
 } from "./kit.js";
 
 // Agents the Start menu offers when installed: [command, name, icon].
@@ -34,6 +34,7 @@ function lead(all, tab) {
 }
 
 function clock(d) {
+  if (koreanLocale()) return koreanTime(d);
   let h = d.getHours();
   const m = String(d.getMinutes()).padStart(2, "0");
   const pm = h >= 12;
@@ -42,6 +43,7 @@ function clock(d) {
 }
 
 function longDate(d) {
+  if (koreanLocale()) return `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 ${KOREAN_WEEKDAYS[d.getDay()]}요일`;
   return d.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
 }
 
@@ -60,7 +62,7 @@ async function appAge() {
 
 export function userName() {
   const h = home() ?? "";
-  const n = h.split(/[\\/]/).filter(Boolean).pop() ?? "User";
+  const n = h.split(/[\\/]/).filter(Boolean).pop() ?? translateText("User");
   return n.charAt(0).toUpperCase() + n.slice(1);
 }
 
@@ -195,22 +197,24 @@ export default class Taskbar {
   // ---- the Start menu
 
   startItems() {
-    const s = this.space();
     const agentItems = AGENTS.filter((a) => this.installed.includes(a[0])).map(([cmd, name, ico]) => ({
       label: name,
+      verbatim: true,
       img: ico,
       act: { run: ["tab.new", { name, argv: [cmd] }] },
     }));
     const spaceItems = spaces().map((p, i) => ({
       label: `${i < 9 ? `&${i + 1} ` : ""}${p.name}`,
+      verbatim: true,
+      numbered: i < 9,
       icon: p.active ? "folder-open" : "folder",
       act: { run: ["space.select", { id: p.id }] },
     }));
-    const layoutItems = layouts().map((name) => ({
-      label: name === "win98" ? "Herdr 98" : name,
-      radio: name === "win98",
-      act: { run: ["layout.switch", { name }] },
-    }));
+    const titles = koreanLocale() ? { main: translateText("Herdr (default)"), terminals: translateText("Terminals"), win98: "Herdr 98" } : { win98: "Herdr 98" };
+    const layoutItems = layouts().map((name) => {
+      const title = Object.hasOwn(titles, name) ? titles[name] : name;
+      return { label: title, verbatim: true, radio: name === "win98", act: { run: ["layout.switch", { name }] } };
+    });
     return [
       { label: "Herdr Update", icon: "update", act: { run: ["app.settings", { section: "updates" }] } },
       { sep: true },
@@ -306,7 +310,7 @@ export default class Taskbar {
             ),
           ),
       )
-      .child(div().relative().flex_1().min_w(0).truncate().text_color(fg).when(pressed, (el) => el.font_weight(700)).child(t.name));
+      .child(div().relative().flex_1().min_w(0).truncate().text_color(fg).when(pressed, (el) => el.font_weight(700)).child(t.name, "verbatim"));
     return button(
       u,
       `tb-${t.id}`,
@@ -319,7 +323,8 @@ export default class Taskbar {
         toggled: pressed,
         pad: [0, 3],
         h: 22,
-        tooltip: `${t.name}${p?.program ? ` - ${p.program.name}` : ""}${t.status ? ` (${t.status})` : ""}`,
+        tooltip: `${t.name}${p?.program ? ` - ${p.program.name}` : ""}${t.status ? ` (${translateText(t.status)})` : ""}`,
+        verbatimTooltip: true,
         onRight: () =>
           openMenu([
             { label: "&Restore", act: { run: ["tab.select", { id: t.id }] }, disabled: pressed },
@@ -407,7 +412,7 @@ export default class Taskbar {
           .id(`tray-${a.address}`)
           .relative()
           .flex_none()
-          .tooltip(`${a.program?.name ?? a.app ?? "Agent"}: ${a.status} - ${a.space_name} \\ ${a.tab_name}`)
+          .tooltip(`${a.program?.name ?? a.app ?? translateText("Agent")}: ${translateText(a.status)} - ${a.space_name} \\ ${a.tab_name}`, "verbatim")
           .on_click(() => run("agent.focus", { terminal: a.address }))
           .child(programIcon(u, a.program, 16))
           .when(Boolean(badge), (el) =>

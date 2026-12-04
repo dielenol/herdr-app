@@ -18,8 +18,8 @@ import {
   props, closeOverlay, run, shared, setShared, terminals, spaces, agents, updates, hc, layout, openOverlay, home, settings,
 } from "herdr";
 import {
-  C, ASSETS, FONT, DOS, unit, root, win, bevel, button, field, well, label, plain, icon, programIcon, sfx, perform, etch,
-  scale, gradient, openDialog, dosPath, setApp,
+  C, ASSETS, FONT, DOS, unit, root, win, bevel, button, field, well, label, icon, programIcon, sfx, perform, etch,
+  scale, gradient, openDialog, dosPath, setApp, lines, translateText, koreanLocale, koreanTime, KOREAN_WEEKDAYS,
 } from "./kit.js";
 import { userName } from "./taskbar.js";
 
@@ -36,12 +36,6 @@ const KIND_TITLE = {
   network: "Network Neighborhood",
   bin: "Recycle Bin",
 };
-
-function lines(text) {
-  return String(text ?? "")
-    .split("\n")
-    .map((l) => div().child(l || " "));
-}
 
 export default class Dialog {
   init(p, cx) {
@@ -279,12 +273,12 @@ export default class Dialog {
         .h(u(15))
         .items_center()
         .overflow_hidden()
-        .child(div().when(this.fresh && Boolean(value), (el) => el.bg(C.select).text_color(C.selectText)).child(value))
+        .child(div().when(this.fresh && Boolean(value), (el) => el.bg(C.select).text_color(C.selectText)).child(value, "verbatim"))
         .child(div().w(u(1)).h(u(13)).bg(C.text).loop("opacity", { from: 0, to: 1, period: 1060 })),
     ).w_full();
   }
 
-  radio(u, id, text, on, fn) {
+  radio(u, id, text, on, fn, verbatim = false) {
     const dot = image(`${ASSETS}/icons/radio-${on ? "on" : "off"}.svg`).flex_none().w(u(12)).h(u(12));
     return h_flex()
       .id(`radio-${id}`)
@@ -295,7 +289,7 @@ export default class Dialog {
         cx.notify();
       })
       .child(dot)
-      .child(label(text));
+      .child(label(text, { verbatim, noAccess: verbatim }));
   }
 
   check(u, id, text, on, fn) {
@@ -341,7 +335,7 @@ export default class Dialog {
               .gap(u(10))
               .flex_wrap()
               .children([null, ...this.machines.map((m) => m.name)].map((m, i) =>
-                this.radio(u, `m${i}`, m ?? "This computer", this.machine === m, () => (this.machine = m)),
+                this.radio(u, `m${i}`, m ?? "This computer", this.machine === m, () => (this.machine = m), m !== null),
               )),
           )
       : null;
@@ -400,7 +394,7 @@ export default class Dialog {
         h_flex()
           .gap(u(8))
           .items_center()
-          .child(div().w(u(32)).child(label("&Open:")))
+          .child(div().min_w(u(32)).flex_none().child(label("&Open:")))
           .child(
             h_flex()
               .flex_1()
@@ -478,7 +472,7 @@ export default class Dialog {
               .child("Copyright \u00a9 1981-2026 The Herd Corp.")
               .child(div().h(u(6)))
               .child("This product is licensed to:")
-              .child(div().pl(u(12)).child(userName()))
+              .child(div().pl(u(12)).child(userName(), "verbatim"))
               .child(div().pl(u(12)).child("Personal Use Edition"))
               .child(div().h(u(6)))
               .child(etch(u))
@@ -517,7 +511,7 @@ export default class Dialog {
               cx.notify();
             })
             .child(programIcon(u, t.program, 16))
-            .child(div().flex_1().truncate().child(`${t.name}${t.status ? ` (${t.status})` : ""}`))
+            .child(div().flex_1().truncate().child(`${t.name}${t.status ? ` (${translateText(t.status)})` : ""}`, "verbatim"))
             .child(div().text_color(i === this.sel ? C.selectText : C.gray).child(t.address)),
         ),
       );
@@ -654,6 +648,7 @@ export default class Dialog {
 
   renderDatetime(u) {
     const d = new Date();
+    const korean = koreanLocale();
     const y = d.getFullYear();
     const mo = d.getMonth();
     const first = new Date(y, mo, 1).getDay();
@@ -666,7 +661,7 @@ export default class Dialog {
     for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
     const cal = v_flex()
       .bg(C.white)
-      .child(h_flex().bg(C.gray).text_color(C.white).children(["S", "M", "T", "W", "T", "F", "S"].map((x) => div().w(u(22)).flex().justify_center().child(x))))
+      .child(h_flex().bg(C.gray).text_color(C.white).children((korean ? KOREAN_WEEKDAYS : ["S", "M", "T", "W", "T", "F", "S"]).map((x) => div().w(u(22)).flex().justify_center().child(x, "verbatim"))))
       .children(
         weeks.map((w) =>
           h_flex().children(
@@ -683,8 +678,8 @@ export default class Dialog {
           ),
         ),
       );
-    const month = d.toLocaleDateString("en-US", { month: "long" });
-    const time = d.toLocaleTimeString("en-US");
+    const month = korean ? `${mo + 1}월` : d.toLocaleDateString("en-US", { month: "long" });
+    const time = korean ? koreanTime(d, true) : d.toLocaleTimeString("en-US");
     const offset = -d.getTimezoneOffset();
     const offsetHours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0");
     const offsetMinutes = String(Math.abs(offset) % 60).padStart(2, "0");
@@ -735,7 +730,7 @@ export default class Dialog {
                 .px(u(1))
                 .text_center()
                 .when(i === this.sel, (el) => el.bg(C.select).text_color(C.selectText))
-                .child(it.label),
+                .child(it.label, it.verbatim ? "verbatim" : undefined),
             ),
         ),
       );
@@ -758,6 +753,7 @@ export default class Dialog {
     const letters = "CDEFGHIJKLMNOPQRSTUVWXYZ";
     const items = spaces().map((s, i) => ({
       label: `${s.name} (${letters[i] ?? "Z"}:)`,
+      verbatim: true,
       icon: s.machine ? "netdrive" : "drive",
       act: { run: ["space.select", { id: s.id }] },
     }));
@@ -772,6 +768,7 @@ export default class Dialog {
       { label: "This computer", icon: "computer", act: { dialog: { kind: "prompt", title: "New Space", text: "Type a name for the new space:", icon: "folder", command: { name: "space.new", args: { machine: "" } } } } },
       ...this.machines.map((m) => ({
         label: m.name,
+        verbatim: true,
         icon: "computer",
         act: { dialog: { kind: "prompt", title: `New Space on ${m.name}`, text: `Type a name for the new space on ${m.name}:`, icon: "netdrive", command: { name: "space.new", args: { machine: m.name } } } },
       })),
@@ -788,6 +785,7 @@ export default class Dialog {
       { icon: "logoff", title: "Leave Herdr 98", text: "Miss the future? Log Off takes you\nback to Herdr's normal layout.\nYour terminals keep running.", go: "&Log Off", act: { dialog: { kind: "logoff" } } },
     ];
     const it = items[this.sel] ?? items[0];
+    const korean = koreanLocale();
     const show = shared("win98.welcome") !== "off";
     return v_flex()
       .child(
@@ -804,9 +802,10 @@ export default class Dialog {
               .items_end()
               .gap(u(6))
               .child(icon(u, "start", 32))
-              .child(div().text_size(u(22)).line_height(`${u(26)}px`).text_color(C.navy).child("Welcome to"))
+              .when(!korean, (el) => el.child(div().text_size(u(22)).line_height(`${u(26)}px`).text_color(C.navy).child("Welcome to")))
               .child(div().text_size(u(22)).line_height(`${u(26)}px`).font_weight(700).text_color(C.text).child("Herdr"))
-              .child(div().text_size(u(22)).line_height(`${u(26)}px`).text_color("#d07000").child("98")),
+              .child(div().text_size(u(22)).line_height(`${u(26)}px`).text_color("#d07000").child("98"))
+              .when(korean, (el) => el.child(div().text_size(u(22)).line_height(`${u(26)}px`).text_color(C.navy).child("시작하기"))),
           ),
       )
       .child(

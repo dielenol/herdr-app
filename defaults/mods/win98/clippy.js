@@ -6,7 +6,7 @@
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, run, shared, setShared, placement } from "herdr";
-import { C, ASSETS, unit, root, button, label, sfx, own } from "./kit.js";
+import { C, ASSETS, unit, root, lines, sfx, own, translateText } from "./kit.js";
 
 const TIPS = [
   "It looks like you're herding agents.\n\nDid you know? Ctrl+Esc opens the Start menu.",
@@ -41,7 +41,7 @@ export default class Clippy {
     const right = placement()?.edge !== "left";
     let balloon = null;
     if (a) {
-      const name = a.program?.name ?? a.app ?? "Your agent";
+      const name = a.program?.name ?? a.app ?? translateText("Your agent");
       const where = `'${a.space_name} \\ ${a.tab_name}'`;
       const text =
         a.status === "blocked"
@@ -100,13 +100,7 @@ export default class Clippy {
       .border(u(1))
       .border_color(C.text)
       .rounded(u(8))
-      .child(
-        v_flex().children(
-          String(text)
-            .split("\n")
-            .map((l) => div().child(l || " ")),
-        ),
-      )
+      .child(v_flex().children(lines(text)))
       .child(
         v_flex()
           .gap(u(3))

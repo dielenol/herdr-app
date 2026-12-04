@@ -4,6 +4,9 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { keys, props, closeOverlay, theme, window } from "herdr";
+import * as herdr from "herdr";
+
+const translateText = herdr.translateText ?? ((text) => text);
 
 const GROUPS = [
   ["spaces", /^space\./],
@@ -82,8 +85,10 @@ export default class Help extends View {
     const t = theme();
     const f = this.filter.toLowerCase();
     const mac = window()?.platform === "macos";
-    const all = keys().map((k) => ({ ...k, shortcut: formatShortcut(k.keys, mac) }))
-      .filter((k) => !f || k.keys.toLowerCase().includes(f) || k.shortcut.toLowerCase().includes(f) || label(k.action).includes(f));
+    const all = keys().map((k) => {
+      const title = label(k.action);
+      return { ...k, shortcut: formatShortcut(k.keys, mac), title, translated: translateText(title) };
+    }).filter((k) => !f || [k.keys, k.shortcut, k.title, k.translated].some(text => text.toLowerCase().includes(f)));
     const seen = new Set();
     const groups = GROUPS.map(([name, re]) => {
       const rows = all.filter((k) => !seen.has(k) && re.test(k.action) && (seen.add(k) || true));
@@ -130,7 +135,7 @@ export default class Help extends View {
                       .rounded(7)
                       .items_center()
                       .child(div().w(190).text_color(t.accent).child(k.shortcut + (k.section !== "global" ? `  (${k.section})` : "")))
-                      .child(div().text_color(t.foreground).child(label(k.action))),
+                      .child(div().text_color(t.foreground).child(k.translated, k.translated === k.title ? undefined : "verbatim")),
                   ),
                 ),
             ),

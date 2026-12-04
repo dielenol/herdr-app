@@ -16,6 +16,7 @@ async function harness() {
   const delay = Promise.withResolvers<void>();
   const globals = {
     View: class {}, checking: () => false, props: () => null, ScrollHandle: { new: () => ({}) },
+    herdr: { translateText: (text: string) => text },
     localStorage: {
       getItem: (key: string) => data.get(key),
       setItem: (key: string, value: string) => data.set(key, value),

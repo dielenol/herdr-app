@@ -58,7 +58,10 @@ function recordElement() {
         if (method === "id" && !target.id) return (id: string) => { target.id = id; return proxy; };
         return Reflect.get(target, method);
       }
-      if (method === "child") return (item: Rendered | string) => { node.items.push(item); return proxy; };
+      if (method === "child") return (item: Rendered | string, mode?: string) => {
+        node.items.push(typeof item === "string" && mode !== "verbatim" ? translateText(item) : item);
+        return proxy;
+      };
       if (method === "children") return (items: Rendered[]) => { node.items.push(...items); return proxy; };
       if (method === "when") return (yes: boolean, build: (el: Rendered) => void) => { if (yes) build(proxy); return proxy; };
       if (method === "on_click") return (action: Rendered["click"]) => { node.click = action; return proxy; };
@@ -85,6 +88,7 @@ function activeLayout(tree: Rendered, name: string) {
 }
 
 let record = false;
+let translateText = (text: string) => text;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
@@ -134,7 +138,7 @@ const values: Record<string, any> = {
 };
 const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
 const args = names.map(name => values[name] ?? (() => undefined));
-const Settings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(...args);
+const Settings = new Function("herdr", ...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))({ translateText: (text: string) => translateText(text) }, ...args);
 
 function settled(invoke: (cx: unknown) => void) {
   return new Promise<void>((done) => {
@@ -335,7 +339,7 @@ test("Settings surfaces distro list failures and recovers without losing the sel
   try {
     wslList = new Error("wsl.exe unavailable");
     await view.loadMachines();
-    expect(view.wslListError).toContain("Couldn't list WSL distros: Error: wsl.exe unavailable");
+    expect(view.wslListError).toContain("Couldn't list WSL distros: wsl.exe unavailable");
     expect(view.person.wsl).toBe("Ubuntu");
     wslList = { code: 1, stdout: "", stderr: "WSL is starting" };
     await view.loadMachines();
@@ -365,6 +369,35 @@ test("Settings WSL Restart runs app.restart without requesting an update", () =>
   } finally {
     record = false;
     platform = "linux";
+  }
+});
+
+test("Settings localizes composed machine statuses and restart hints while preserving machine names", () => {
+  const view = new Settings();
+  view.person = { wsl: "Ubuntu" };
+  view.wslDistros = ["Ubuntu"];
+  view.machineList = [];
+  view.machineBusy = {};
+  view.machineResults = {};
+  record = true;
+  platform = "windows";
+  const labels: Record<string, string> = {
+    "Connected": "연결됨",
+    "connected": "연결됨",
+    "Restart to switch to Ubuntu": "다시 시작하면 Ubuntu로 전환됩니다",
+  };
+  translateText = (text) => labels[text] ?? text;
+  try {
+    const local = control(view.machines({}), "st-local-machine");
+    expect([...renderedItems(local!)]).toContain("연결됨 · hc 0.1.22 · 다시 시작하면 Ubuntu로 전환됩니다");
+    const remote = view.machineRow({}, { name: "Connected", state: "connected", target: "dev@host", version: "0.1.22" }, "0.1.22");
+    const text = [...renderedItems(remote)];
+    expect(text).toContain("Connected");
+    expect(text).toContain("dev@host · 연결됨 · hc 0.1.22");
+  } finally {
+    record = false;
+    platform = "linux";
+    translateText = (text) => text;
   }
 });
 
