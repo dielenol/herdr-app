@@ -3,13 +3,13 @@ use herdr_shell::action::ShellAction;
 
 actions!(herdr, [Quit, Hide, HideOthers, ShowAll, Settings]);
 
-pub fn init(cx: &mut App) {
+pub fn init(cx: &mut App, language: &str) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Settings, _| crate::mods::request(crate::mods::Request::Run { name: "app.settings".into(), args: serde_json::Value::Null }));
-    refresh_menus(cx);
+    install_menus(cx, language);
 }
 
 pub fn action(name: &str) -> Option<Box<dyn Action>> {
@@ -25,17 +25,21 @@ pub fn action(name: &str) -> Option<Box<dyn Action>> {
 
 /// Builds the menu bar again. macOS takes each item's key from the keymap
 /// when the bar is built, so this runs after keys.json loads, and when the
-/// layouts or the shown layout change.
+/// layouts, the shown layout, or the language change.
 pub fn refresh_menus(cx: &mut App) {
+    install_menus(cx, &crate::settings::get().language);
+}
+
+fn install_menus(cx: &mut App, language: &str) {
     let shown = crate::mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned));
-    cx.set_menus(menus(&crate::window::layout_names(), shown.as_deref()));
+    cx.set_menus(menus(&crate::window::layout_names(), shown.as_deref(), language));
 }
 
 /// An item that runs a command as keys.json names it (`pane.split:right`).
 /// It is the same action as the key's, so the item shows the person's key.
-fn command(title: &str, command: &str) -> MenuItem {
+fn command(title: impl Into<SharedString>, command: &str) -> MenuItem {
     MenuItem::Action {
-        name: title.to_owned().into(),
+        name: title.into(),
         action: action(command).unwrap_or_else(|| Box::new(ShellAction::new(command.to_owned()))),
         os_action: None,
         checked: false,
@@ -61,76 +65,77 @@ pub fn dispatch_edit(action: &ShellAction, terminal_focused: bool, window: &mut 
     true
 }
 
-/// GPUI registers the menu named "Window" as the app's windows menu, so
-/// macOS adds its own window items there (tiling, the window list).
-pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
+pub(crate) fn menus(layouts: &[String], shown: Option<&str>, language: &str) -> Vec<Menu> {
+    let language = crate::i18n::normalize(language);
+    let label = |title: &'static str| crate::i18n::native_menu_label(language, title);
+    let item = |title, id| command(label(title), id);
     let layout_items = layouts
         .iter()
-        .map(|name| command(name, &format!("layout.switch:{name}")).checked(Some(name.as_str()) == shown))
-        .chain([MenuItem::separator(), command("Next Layout", "layout.switch")]);
+        .map(|name| command(name.clone(), &format!("layout.switch:{name}")).checked(Some(name.as_str()) == shown))
+        .chain([MenuItem::separator(), item("Next Layout", "layout.switch")]);
     vec![
         Menu::new("Herdr").items([
-            command("What's New", "app.whats_new"),
-            command("Check for Updates…", "app.settings:updates"),
+            item("What's New", "app.whats_new"),
+            item("Check for Updates…", "app.settings:updates"),
             MenuItem::separator(),
-            command("Settings…", "app.settings"),
+            item("Settings…", "app.settings"),
             MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::os_submenu(label("Services"), SystemMenuType::Services),
             MenuItem::separator(),
-            command("Hide Herdr", "app.hide"),
-            command("Hide Others", "app.hide_others"),
-            command("Show All", "app.show_all"),
+            item("Hide Herdr", "app.hide"),
+            item("Hide Others", "app.hide_others"),
+            item("Show All", "app.show_all"),
             MenuItem::separator(),
-            command("Quit Herdr", "app.quit"),
+            item("Quit Herdr", "app.quit"),
         ]),
-        Menu::new("File").items([
-            command("New Tab", "tab.new"),
-            command("New Space", "space.new"),
+        Menu::new(label("File")).items([
+            item("New Tab", "tab.new"),
+            item("New Space", "space.new"),
             MenuItem::separator(),
-            command("Split Right", "pane.split:right"),
-            command("Split Down", "pane.split:down"),
+            item("Split Right", "pane.split:right"),
+            item("Split Down", "pane.split:down"),
             MenuItem::separator(),
-            command("Rename Tab…", "tab.rename"),
-            command("Rename Space…", "space.rename"),
+            item("Rename Tab…", "tab.rename"),
+            item("Rename Space…", "space.rename"),
             MenuItem::separator(),
-            command("Close Pane", "pane.close"),
-            command("Close Tab", "tab.close"),
-            command("Close Space", "space.close"),
+            item("Close Pane", "pane.close"),
+            item("Close Tab", "tab.close"),
+            item("Close Space", "space.close"),
         ]),
-        Menu::new("Edit").items([
-            MenuItem::os_action("Copy", ShellAction::new("terminal.copy"), OsAction::Copy),
-            MenuItem::os_action("Paste", ShellAction::new("terminal.paste"), OsAction::Paste),
+        Menu::new(label("Edit")).items([
+            MenuItem::os_action(label("Copy"), ShellAction::new("terminal.copy"), OsAction::Copy),
+            MenuItem::os_action(label("Paste"), ShellAction::new("terminal.paste"), OsAction::Paste),
             MenuItem::separator(),
-            command("Find…", "terminal.search"),
+            item("Find…", "terminal.search"),
         ]),
-        Menu::new("View").items([
-            MenuItem::submenu(Menu::new("Layout").items(layout_items)),
-            command("Toggle Sidebar", "layout.toggle:sidebar"),
-            command("Zoom Pane", "pane.zoom"),
+        Menu::new(label("View")).items([
+            MenuItem::submenu(Menu::new(label("Layout")).items(layout_items)),
+            item("Toggle Sidebar", "layout.toggle:sidebar"),
+            item("Zoom Pane", "pane.zoom"),
             MenuItem::separator(),
-            command("Actual Size", "app.zoom_reset"),
-            command("Zoom In", "app.zoom_in"),
-            command("Zoom Out", "app.zoom_out"),
+            item("Actual Size", "app.zoom_reset"),
+            item("Zoom In", "app.zoom_in"),
+            item("Zoom Out", "app.zoom_out"),
             MenuItem::separator(),
-            command("Command Palette…", "app.palette"),
+            item("Command Palette…", "app.palette"),
         ]),
-        Menu::new("Window").items([
-            command("Minimize", "window.minimize"),
-            command("Zoom", "window.maximize"),
+        Menu::new(label("Window")).role(MenuRole::Window).items([
+            item("Minimize", "window.minimize"),
+            item("Zoom", "window.maximize"),
             MenuItem::separator(),
-            command("Go to Tab…", "mod.open:picker"),
-            command("Next Tab", "tab.next"),
-            command("Previous Tab", "tab.prev"),
-            command("Next Space", "space.next"),
-            command("Previous Space", "space.prev"),
-            command("Next Agent", "agent.next"),
-            command("Previous Agent", "agent.prev"),
+            item("Go to Tab…", "mod.open:picker"),
+            item("Next Tab", "tab.next"),
+            item("Previous Tab", "tab.prev"),
+            item("Next Space", "space.next"),
+            item("Previous Space", "space.prev"),
+            item("Next Agent", "agent.next"),
+            item("Previous Agent", "agent.prev"),
         ]),
-        Menu::new("Help").items([
-            command("Keyboard Shortcuts", "app.help"),
-            command("Welcome to Herdr", "app.welcome"),
+        Menu::new(label("Help")).role(MenuRole::Help).items([
+            item("Keyboard Shortcuts", "app.help"),
+            item("Welcome to Herdr", "app.welcome"),
             MenuItem::separator(),
-            command("Send Feedback…", "app.feedback"),
+            item("Send Feedback…", "app.feedback"),
         ]),
     ]
 }
@@ -139,7 +144,7 @@ pub(crate) fn menus(layouts: &[String], shown: Option<&str>) -> Vec<Menu> {
 mod tests {
     // Not `super::*`: gpui's `test` attribute would replace the standard one.
     use super::{ShellAction, menus};
-    use gpui::{Action, Keymap, Menu, MenuItem};
+    use gpui::{Action, Keymap, Menu, MenuItem, MenuRole, OsAction, SystemMenuType};
 
     fn actions(items: &[MenuItem], out: &mut Vec<(String, Box<dyn Action>)>) {
         for item in items {
@@ -162,7 +167,7 @@ mod tests {
     /// A renamed command would leave an item that does nothing.
     #[test]
     fn every_menu_item_runs_a_command() {
-        let menus = menus(&["main".into(), "terminals".into()], Some("main"));
+        let menus = menus(&["main".into(), "terminals".into()], Some("main"), "en");
         for (title, action) in all(&menus) {
             let Some(shell) = action.as_any().downcast_ref::<ShellAction>() else { continue };
             let (name, value) = shell.id().split_once(':').map_or((shell.id(), None), |(n, v)| (n, Some(v)));
@@ -174,12 +179,49 @@ mod tests {
         assert!(menus.iter().any(|m| m.name == "Window"));
     }
 
+    #[test]
+    fn korean_menus_keep_actions_and_native_roles() {
+        let layouts = ["File".into()];
+        let korean = menus(&layouts, Some("File"), "ko");
+        let english = menus(&layouts, Some("File"), "en");
+        let titles = korean.iter().map(|menu| menu.name.as_ref()).collect::<Vec<_>>();
+        assert_eq!(titles, ["Herdr", "파일", "편집", "보기", "창", "도움말"]);
+        assert_eq!(korean[4].role, Some(MenuRole::Window));
+        assert_eq!(korean[5].role, Some(MenuRole::Help));
+        assert!(korean[0].items.iter().any(|item| matches!(
+            item,
+            MenuItem::SystemMenu(menu) if menu.name == "서비스" && menu.menu_type == SystemMenuType::Services
+        )));
+        assert!(matches!(
+            &korean[2].items[0],
+            MenuItem::Action { name, os_action: Some(OsAction::Copy), .. } if name.as_ref() == "복사"
+        ));
+        let MenuItem::Submenu(layout_menu) = &korean[3].items[0] else {
+            panic!("View starts with Layout")
+        };
+        assert_eq!(layout_menu.name.as_ref(), "레이아웃");
+        assert!(matches!(
+            &layout_menu.items[0],
+            MenuItem::Action { name, checked: true, .. } if name.as_ref() == "File"
+        ));
+
+        let original_actions = all(&english);
+        let translated_actions = all(&korean);
+        assert_eq!(translated_actions.len(), original_actions.len());
+        for ((original, action), (translated, localized_action)) in original_actions.iter().zip(&translated_actions) {
+            if original != "File" {
+                assert_ne!(translated, original, "missing Korean menu label");
+            }
+            assert!(action.partial_eq(localized_action.as_ref()), "{translated} changed its action");
+        }
+    }
+
     /// Items show the key the keymap binds to the same command.
     #[cfg(target_os = "macos")]
     #[gpui::test]
     fn menu_items_show_the_shipped_keys(cx: &mut gpui::TestAppContext) {
         let keymap = Keymap::new(cx.read(|cx| crate::keys::parse(crate::keys::DEFAULTS, cx)).unwrap());
-        let menus = menus(&[], None);
+        let menus = menus(&[], None, "en");
         let items = all(&menus);
         let key = |title: &str| {
             let (_, action) = items.iter().find(|(t, _)| t == title).unwrap();
@@ -197,7 +239,7 @@ mod tests {
     #[gpui::test]
     fn clipboard_items_show_personal_keys(cx: &mut gpui::TestAppContext) {
         let keymap = Keymap::new(cx.read(|cx| crate::keys::parse(r#"{"global":{"cmd-alt-c":"terminal.copy","cmd-alt-v":"terminal.paste"}}"#, cx)).unwrap());
-        let items = all(&menus(&[], None));
+        let items = all(&menus(&[], None, "en"));
         for (title, shortcut) in [("Copy", "cmd-alt-c"), ("Paste", "cmd-alt-v")] {
             let (_, action) = items.iter().find(|(name, _)| name == title).unwrap();
             assert_eq!(keymap.bindings_for_action(action.as_ref()).next().unwrap().keystrokes()[0], gpui::KeyBinding::new(shortcut, gpui::NoAction, None).keystrokes()[0]);
@@ -206,7 +248,7 @@ mod tests {
 
     #[test]
     fn the_layout_menu_marks_the_shown_layout() {
-        let menus = menus(&["main".into(), "terminals".into()], Some("terminals"));
+        let menus = menus(&["main".into(), "terminals".into()], Some("terminals"), "en");
         let view = menus.iter().find(|m| m.name == "View").unwrap();
         let Some(MenuItem::Submenu(layouts)) = view.items.first() else { panic!("View starts with Layout") };
         let checked: Vec<String> = layouts

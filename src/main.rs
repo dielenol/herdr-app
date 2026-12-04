@@ -251,7 +251,7 @@ fn main() {
             })
             .detach();
             #[cfg(target_os = "macos")]
-            macos::init(cx);
+            macos::init(cx, person.as_ref().ok().and_then(|p| p.language.as_deref()).unwrap_or("en"));
             if fresh {
                 let width = cx.primary_display().map(|d| f32::from(d.bounds().size.width));
                 let zoom = settings::first_zoom(width);

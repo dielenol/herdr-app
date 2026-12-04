@@ -1086,7 +1086,13 @@ impl AppWindow {
         if !problems.is_empty() {
             self.report_layout(&problems.join("; "));
         }
+        #[cfg(target_os = "macos")]
+        let language_changed = s.language != settings::get().language;
         if settings::set(s) {
+            #[cfg(target_os = "macos")]
+            if language_changed {
+                crate::macos::refresh_menus(cx);
+            }
             for term in self.terms.values() {
                 term.view.read(cx).refresh_theme();
             }

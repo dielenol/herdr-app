@@ -10,6 +10,18 @@ pub struct Menu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Its role in the menu bar, independent of the displayed name.
+    pub role: Option<MenuRole>,
+}
+
+/// A menu-bar role that gives the operating system control of additional items.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MenuRole {
+    /// The Window menu, populated by the system with the window list.
+    Window,
+    /// The Help menu, which gets system-provided search.
+    Help,
 }
 
 impl Menu {
@@ -19,6 +31,7 @@ impl Menu {
             name: name.into(),
             items: vec![],
             disabled: false,
+            role: None,
         }
     }
 
@@ -34,12 +47,19 @@ impl Menu {
         self
     }
 
+    /// Set this top-level menu's role.
+    pub fn role(mut self, role: MenuRole) -> Self {
+        self.role = Some(role);
+        self
+    }
+
     /// Create an OwnedMenu from this Menu
     pub fn owned(self) -> OwnedMenu {
         OwnedMenu {
             name: self.name.to_string().into(),
             items: self.items.into_iter().map(|item| item.owned()).collect(),
             disabled: self.disabled,
+            role: self.role,
         }
     }
 }
@@ -244,6 +264,9 @@ pub struct OwnedMenu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// Its role in the menu bar, independent of the displayed name.
+    pub role: Option<MenuRole>,
 }
 
 /// The different kinds of items that can be in a menu
@@ -412,6 +435,7 @@ mod tests {
             name: "Submenu".into(),
             items: vec![],
             disabled: true,
+            role: None,
         });
         assert_eq!(
             match &submenu {

@@ -2,7 +2,8 @@
 //! `translate` (the hook in gpui-shell, installed by `install`), so the shipped
 //! mods stay written in English and a language is just a table:
 //! `defaults/i18n/<code>.json` with `exact` strings and `patterns` where `{}`
-//! stands for a piece that varies (a name, a count).
+//! stands for a piece that varies (a name, a count). The native menu bar
+//! uses the `native_menu` strings so labels can follow macOS terminology.
 //!
 //! English is the default and the fallback: a string with no entry is drawn as
 //! written.
@@ -28,6 +29,8 @@ struct Pattern {
 
 struct Table {
     exact: HashMap<String, String>,
+    #[cfg(any(target_os = "macos", test))]
+    native_menu: HashMap<String, String>,
     /// Keys in lowercase, for text a mod upper-cased (section headings).
     folded: HashMap<String, String>,
     /// Directions and sort choices inserted by the app.
@@ -56,7 +59,14 @@ fn load(json: &str) -> Table {
     // The most specific first: more literal text wins.
     patterns.sort_by_key(|p| std::cmp::Reverse(p.parts.iter().map(String::len).sum::<usize>()));
     let pieces = strings("pieces").into_iter().collect();
-    Table { exact, folded, pieces, patterns }
+    Table {
+        exact,
+        #[cfg(any(target_os = "macos", test))]
+        native_menu: strings("native_menu").into_iter().collect(),
+        folded,
+        pieces,
+        patterns,
+    }
 }
 
 fn table_for(code: &str) -> Option<&'static Table> {
@@ -76,6 +86,12 @@ pub fn normalize(code: &str) -> &'static str {
 
 pub fn set_language(code: &str) {
     *CURRENT.write().unwrap() = normalize(code);
+}
+
+/// Translates a fixed menu label using the selected language.
+#[cfg(any(target_os = "macos", test))]
+pub fn native_menu_label<'a>(language: &str, label: &'a str) -> &'a str {
+    table_for(language).and_then(|table| table.native_menu.get(label)).map_or(label, String::as_str)
 }
 
 /// Puts the translator where mods' text goes through it.

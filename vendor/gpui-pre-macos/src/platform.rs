@@ -13,9 +13,10 @@ use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
+    MenuRole, OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
+    Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    WindowingRequest,
     popup::PopupNotSupportedError,
 };
 use gpui_apple::{
@@ -280,6 +281,7 @@ impl MacPlatform {
         keymap: &Keymap,
     ) -> Retained<NSMenu> {
         unsafe {
+            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let application_menu = NSMenu::new(self.1);
             let _: () = msg_send![&application_menu, setDelegate: delegate];
 
@@ -298,9 +300,18 @@ impl MacPlatform {
                 menu_item.setSubmenu(Some(&menu));
                 application_menu.addItem(&menu_item);
 
-                if menu_config.name == "Window" {
-                    let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                    let _: () = msg_send![app, setWindowsMenu: &*menu];
+                // HERDR: select the system menus by role even when their titles are localized.
+                let role = menu_config
+                    .role
+                    .or_else(|| (menu_config.name == "Window").then_some(MenuRole::Window));
+                match role {
+                    Some(MenuRole::Window) => {
+                        let _: () = msg_send![app, setWindowsMenu: &*menu];
+                    }
+                    Some(MenuRole::Help) => {
+                        let _: () = msg_send![app, setHelpMenu: &*menu];
+                    }
+                    None => {}
                 }
             }
 
@@ -445,6 +456,7 @@ impl MacPlatform {
                     name,
                     items,
                     disabled,
+                    ..
                 }) => {
                     let item = NSMenuItem::new(self.1);
                     let submenu = NSMenu::new(self.1);
@@ -467,7 +479,7 @@ impl MacPlatform {
                     match menu_type {
                         SystemMenuType::Services => {
                             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                            let _: () = msg_send![app, setServicesMenu: &*item];
+                            let _: () = msg_send![app, setServicesMenu: &*submenu];
                         }
                     }
 
