@@ -268,7 +268,7 @@ impl ShellRuntime {
         argument: &Value<'js>,
     ) -> JsResult<SlotValue> {
         match slot.site() {
-            SlotSite::Text => Ok(SlotValue::Text(text_of(ctx, argument)?)),
+            SlotSite::Text { .. } => Ok(SlotValue::Text(text_of(ctx, argument)?)),
             SlotSite::Argument {
                 op,
                 argument: index,
@@ -307,10 +307,10 @@ impl ShellRuntime {
     }
 
     /// Records the text node a `.child(argument)` inside a body describes.
-    pub(super) fn text_slot(&self, ctx: &Ctx<'_>, argument: u16) -> JsResult<SpecId> {
+    pub(super) fn text_slot(&self, ctx: &Ctx<'_>, argument: u16, verbatim: bool) -> JsResult<SpecId> {
         self.require_discovery(ctx)?;
         let node = self.arena.borrow_mut().push(Component::Text(String::new()));
-        self.note_slot(ctx, Slot::new(node, SlotSite::Text, argument))?;
+        self.note_slot(ctx, Slot::new(node, SlotSite::Text { verbatim }, argument))?;
         Ok(node)
     }
 

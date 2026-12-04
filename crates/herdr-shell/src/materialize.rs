@@ -1094,7 +1094,8 @@ fn materialize_component(
         }
         Component::Module(spec) => materialize_module_component(spec, parts, window, cx),
         Component::TextView(spec) => materialize_text_view(runtime, spec, parts, cx),
-        Component::Text(value) => materialize_text_run(value, parts),
+        Component::Text(value) => materialize_text_run(crate::translate_text(&value), parts),
+        Component::VerbatimText(value) => materialize_text_run(value, parts),
         Component::Button(id) => materialize_button(runtime, id, parts, window),
         Component::Link(id) => materialize_link(runtime, id, parts),
         Component::Checkbox(id) => materialize_checkbox(runtime, id, parts),
@@ -1312,7 +1313,7 @@ fn materialize_text_run(value: String, parts: Box<MaterializeParts>) -> AnyEleme
     // holding it.
     warn_unhonoured_a11y(&behavior, "text", &[]);
     warn_without_surface("text", &refinement, &states, &children);
-    SharedString::from(crate::translate_text(&value)).into_any_element()
+    SharedString::from(value).into_any_element()
 }
 
 #[inline(never)]
@@ -4116,10 +4117,11 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
                     });
         }
         "tooltip" => {
+            let verbatim = args.get(1).and_then(|value| value.as_str().ok()) == Some("verbatim");
             behavior.tooltip = args
                 .first()
                 .and_then(|value| value.as_str().ok())
-                .map(|s| SharedString::from(crate::translate_text(s)));
+                .map(|s| if verbatim { SharedString::from(s) } else { crate::translate_text(s).into() });
         }
         "open_delay" => behavior.open_delay = milliseconds(args),
         "close_delay" => behavior.close_delay = milliseconds(args),

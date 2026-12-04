@@ -128,8 +128,8 @@ export default class TerminalsBar extends View {
             .min_w(0)
             .gap(6)
             .truncate()
-            .child(div().flex_none().text_color(c.active ? C.text : "#c4c6ca").child(c.name))
-            .when(Boolean(where), (el) => el.child(div().truncate().text_color(C.dim).child(where))),
+            .child(div().flex_none().text_color(c.active ? C.text : "#c4c6ca").child(c.name, "verbatim"))
+            .when(Boolean(where), (el) => el.child(div().truncate().text_color(C.dim).child(where, "verbatim"))),
         );
     };
 
@@ -156,7 +156,7 @@ export default class TerminalsBar extends View {
           .hover((s) => s.text_color(C.text))
           .on_click(() => openOverlay({ mod: "picker", kind: "popup", at: "top", offset: 40, width: 640, height: 0.8 }))
           .child(svg("mods/terminals-bar/stack.svg").size(15))
-          .child(div().max_w(160).truncate().text_color(C.text).child(space.name)),
+          .child(div().max_w(160).truncate().text_color(C.text).child(space.name, "verbatim")),
       )
       .child(
         h_flex()

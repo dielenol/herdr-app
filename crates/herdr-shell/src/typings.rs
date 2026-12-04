@@ -1302,13 +1302,14 @@ const ELEMENT_METHODS: &str = r#"    /**
      * A **string is an element**, exactly as `&str`, `String` and
      * `SharedString` implement `IntoElement` in GPUI: `.child("hello")` is how
      * text is written, and the style comes from the element holding it.
+     * Use `"verbatim"` for user content that must keep its original spelling.
      *
      * An `Entity` from `cx.new(...)` is a child too, the way an `Entity<V>` is
      * renderable in GPUI — that is how a retained nested view is mounted. One
      * entity may appear once per parent snapshot; a second mount in the same
      * description is refused before any of it is published.
      */
-    child<Self extends Element>(this: Self, child: Element | Entity | string | number | boolean): Self;
+    child<Self extends Element>(this: Self, child: Element | Entity | string | number | boolean, mode?: "verbatim"): Self;
     /** Adds several children, in order. */
     children<Self extends Element>(this: Self, children: Iterable<Element | Entity | string | number | boolean>): Self;
     /**
@@ -1661,8 +1662,9 @@ const ELEMENT_METHODS: &str = r#"    /**
      *
      * A tooltip is not a substitute for `accessibility_label`. A screen reader
      * announces the label; the tooltip is for the pointer.
+     * Use `"verbatim"` for a tooltip that shows user content.
      */
-    tooltip<Self extends Element>(this: Self, text: string): Self;
+    tooltip<Self extends Element>(this: Self, text: string, mode?: "verbatim"): Self;
     /** Blocks activation and reports the disabled state. Draw it yourself. */
     disabled<Self extends Element>(this: Self, value: boolean): Self;
     /** Reports the selected state of a `Button`. */

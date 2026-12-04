@@ -241,6 +241,7 @@ pub(crate) enum Component {
     /// that was already published.
     ChildView(ChildViewSpec),
     Text(String),
+    VerbatimText(String),
     #[allow(dead_code)] // Constructed by descriptor-driven QuickJS installation in the next layer.
     Registered(RegisteredComponentSpec),
     Button(String),
@@ -677,7 +678,7 @@ impl Component {
             Component::Module(_) => "module_component",
             Component::TextView(_) => "TextView",
             Component::ChildView(_) => "child_view",
-            Component::Text(_) => "text",
+            Component::Text(_) | Component::VerbatimText(_) => "text",
             Component::Registered(component) => component.name(),
             Component::Button(_) => "Button",
             Component::Link(_) => "Link",
@@ -902,7 +903,7 @@ impl ItemSpecs {
 pub(crate) enum SlotSite {
     /// The string a [`Component::Text`] node carries — what `.child(value)`
     /// records.
-    Text,
+    Text { verbatim: bool },
     /// One argument of a recorded [`SpecOp::ParamStyle`] or [`SpecOp::Method`].
     Argument { op: u16, argument: u8 },
     /// The [`CallbackId`] of a recorded [`SpecOp::Callback`]. A handler is a
@@ -1245,8 +1246,8 @@ impl SpecArena {
             .ok_or(SpecError::Expired)?;
 
         match (slot.site(), value) {
-            (SlotSite::Text, SlotValue::Text(text)) => {
-                node.component = Some(Component::Text(text));
+            (SlotSite::Text { verbatim }, SlotValue::Text(text)) => {
+                node.component = Some(if verbatim { Component::VerbatimText(text) } else { Component::Text(text) });
             }
             (SlotSite::Argument { op, argument }, SlotValue::Value(bridged)) => {
                 let target = node.ops.get_mut(op as usize).ok_or(SpecError::Expired)?;
@@ -1332,6 +1333,7 @@ impl SpecArena {
                 spec.text,
             )),
             Component::Text(value)
+            | Component::VerbatimText(value)
             | Component::Button(value)
             | Component::Link(value)
             | Component::Checkbox(value)

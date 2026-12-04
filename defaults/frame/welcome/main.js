@@ -277,7 +277,7 @@ export default class Welcome extends View {
       .bg(t.background)
       .border_1()
       .border_color(t.input)
-      .child(div().text_size(13).line_height("20px").text_color(t.foreground).child(text))
+      .child(div().text_size(13).line_height("20px").text_color(t.foreground).child(text, "verbatim"))
       .child(
         h_flex().child(
           div()
@@ -349,7 +349,7 @@ export default class Welcome extends View {
       .border_b(1)
       .border_color(t.border)
       .child(svg(W(icon)).size(15).text_color(t.muted))
-      .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(name))
+      .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(name, icon === "server" ? "verbatim" : undefined))
       .child(div().text_size(12).text_color(t.dim).child(note))
       .child(div().w(8).h(8).rounded(4).bg(ok ? t.ansi2 : t.dim));
   }

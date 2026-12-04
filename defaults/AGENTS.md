@@ -1366,7 +1366,9 @@ Positions are in window pixels, with `local_position` relative to the
 element's box. Track a left drag while `pressed_button === "left"`. If it
 ends outside the window without a release event, cancel on the next move
 that reports no left button.
-`.when(cond, (el) => …)`, `.children([...])`. Controls from `gpui-base`
+`.when(cond, (el) => …)`, `.children([...])`. Use `.child(value, "verbatim")`
+or `.tooltip(value, "verbatim")` for user content such as names and file paths.
+Controls from `gpui-base`
 (`Button`, `Checkbox`, `Switch`, `InputState` + `Input`) are unstyled: style
 them. Text states (`InputState`, `TextareaState`, `EditorState`) take the
 keyboard with `focus()` and give it back with `blur()`. Herdr then hands the

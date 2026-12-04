@@ -611,7 +611,7 @@ export default class Settings extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(onClick)
-        .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(label));
+        .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(label, "verbatim"));
     return v_flex()
       .id(`st-font-list-${which}`)
       .w(360)
@@ -849,7 +849,7 @@ export default class Settings extends View {
       .child(h_flex().gap(10).items_center().flex_wrap()
         .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
         .child(v_flex().flex_grow(1).flex_basis(130).min_w(0).gap(3)
-          .child(div().text_size(13.5).text_color(t.foreground).child(m.name))
+          .child(div().text_size(13.5).text_color(t.foreground).child(m.name, "verbatim"))
           .child(div().text_size(12).line_height("17px").text_color(t.muted).child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`)))
         .when(m.keeps_running_after_logout === false, el => el.child(div().id(`st-m-logout-${m.name}`)
           .text_color(t.blocked).cursor_pointer().tooltip("Agents stop when you disconnect. Click for the fix.")

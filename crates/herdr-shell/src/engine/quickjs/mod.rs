@@ -5871,7 +5871,7 @@ globalThis.__gpui = (() => {
   // element always carries `__id`, so the branch costs the hot path one
   // `undefined` test and the slow side is the case that used to fail with
   // rquickjs' "Error converting from undefined to f64".
-  const childId = (child) => {
+  const childId = (child, mode) => {
     const id = child?.__id;
     if (id !== undefined) return id;
     // A string is an element. GPUI implements `IntoElement` for `&str`,
@@ -5879,19 +5879,19 @@ globalThis.__gpui = (() => {
     // there, and the style comes from the element holding it.
     const kind = typeof child;
     if (kind === "string" || kind === "number" || kind === "boolean") {
-      return __text(String(child));
+      return mode === "verbatim" ? __verbatim_text(String(child)) : __text(String(child));
     }
     // A template's sentinel, reached only while a template body is running.
     // Checked after elements and strings so the ordinary description pays
     // nothing for it.
-    if (child?.__slot !== undefined) return __text_slot(child.__slot);
+    if (child?.__slot !== undefined) return __text_slot(child.__slot, mode === "verbatim");
     if (child?.__entity) return __child_view(child.__handle);
     throw new TypeError(
       "child(value) expects an element, a string, or an entity from cx.new(Class, props)",
     );
   };
-  methods.child = function (child) {
-    __attach(this.__id, childId(child));
+  methods.child = function (child, mode) {
+    __attach(this.__id, childId(child, mode));
     return this;
   };
   methods.children = function (list) {
@@ -7602,6 +7602,7 @@ impl ShellRuntime {
                 }),
             )?;
             text_constructor(&globals, "__text", runtime.clone(), Component::Text)?;
+            text_constructor(&globals, "__verbatim_text", runtime.clone(), Component::VerbatimText)?;
             let text_view_runtime = runtime.clone();
             globals.set(
                 "__text_view",
@@ -8068,8 +8069,8 @@ impl ShellRuntime {
             let text_slot_runtime = runtime.clone();
             globals.set(
                 "__text_slot",
-                Func::from(move |ctx: Ctx<'_>, argument: u16| {
-                    upgrade(&text_slot_runtime, &ctx)?.text_slot(&ctx, argument)
+                Func::from(move |ctx: Ctx<'_>, argument: u16, verbatim: bool| {
+                    upgrade(&text_slot_runtime, &ctx)?.text_slot(&ctx, argument, verbatim)
                 }),
             )?;
 

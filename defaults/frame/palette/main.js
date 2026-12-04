@@ -136,6 +136,7 @@ function modEntry(p, known) {
     name: p.command, args, group: group && group !== "Recent" ? group : "Mod",
     title: p.title, words: `${typeof p.words === "string" ? p.words : ""} ${p.mod}`,
     modArgs: c?.args,
+    mode: "verbatim",
   };
 }
 
@@ -337,8 +338,8 @@ export default class Palette extends View {
       .sort((a, b) => b.score - a.score || (rank(a.e) < 0 ? 99 : rank(a.e)) - (rank(b.e) < 0 ? 99 : rank(b.e)));
   }
 
-  title(t, text, hits, on) {
-    if (!hits?.length) return div().text_color(on ? t.foreground : t.muted).child(text);
+  title(t, text, hits, on, mode) {
+    if (!hits?.length) return div().text_color(on ? t.foreground : t.muted).child(text, mode);
     const parts = [];
     let cur = "";
     let lit = false;
@@ -352,7 +353,7 @@ export default class Palette extends View {
       cur += ch;
     });
     if (cur) parts.push([cur, lit]);
-    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : on ? t.foreground : t.muted).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"))));
+    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : on ? t.foreground : t.muted).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"), mode)));
   }
 
   render() {
@@ -410,8 +411,8 @@ export default class Palette extends View {
           .when(on, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
           .on_click(() => this.go(r.e))
-          .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on)))
-          .when(Boolean(this.query), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(r.e.group)))
+          .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on, r.e.mode)))
+          .when(Boolean(this.query), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(r.e.group, r.e.mode)))
           .when(Boolean(k), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(formatShortcut(k, mac)))),
       );
     });
