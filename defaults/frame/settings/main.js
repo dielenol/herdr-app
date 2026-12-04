@@ -449,8 +449,10 @@ export default class Settings extends View {
   }
 
   languagePicker(t, cx) {
-    const now = this.person.language ?? "en";
+    const wanted = typeof this.person.language === "string" ? this.person.language.toLowerCase() : "en";
+    const now = LANGUAGES.find(([value]) => value.toLowerCase() === wanted)?.[0] ?? "en";
     return h_flex()
+      .flex_wrap()
       .p(2)
       .gap(2)
       .rounded(8)

@@ -6,6 +6,8 @@ Herdr는 터미널과 코딩 에이전트를 위한 데스크톱 앱입니다. �
 
 ## 설치
 
+한국어 UI를 사용하려면 이 포크의 소스를 빌드하고 **Settings → Look → Interface language**에서 **한국어**를 선택하세요. 아래 설치 명령은 공식 배포판을 설치합니다.
+
 ### Linux 및 macOS
 
 ```sh

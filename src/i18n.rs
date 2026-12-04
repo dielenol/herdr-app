@@ -5,11 +5,10 @@
 //! stands for a piece that varies (a name, a count).
 //!
 //! English is the default and the fallback: a string with no entry is drawn as
-//! written. Set `HERDR_I18N_DUMP=<file>` to append every string that has no
-//! entry in the chosen language to that file (one JSON string per line).
+//! written.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 /// The languages the settings offer: (code in settings.json, name in its own language).
 pub const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("zh-CN", "简体中文"), ("ko", "한국어")];
@@ -17,19 +16,21 @@ pub const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("zh-CN", "简体中
 const ZH_CN: &str = include_str!("../defaults/i18n/zh-CN.json");
 const KO: &str = include_str!("../defaults/i18n/ko.json");
 
-static CURRENT: RwLock<String> = RwLock::new(String::new());
+static CURRENT: RwLock<&'static str> = RwLock::new("en");
 
 struct Pattern {
     /// The literal pieces around the `{}`s, in order (one more than there are holes).
     parts: Vec<String>,
     to: String,
+    /// The patterns whose argument comes from a fixed UI vocabulary.
+    translate_piece: bool,
 }
 
 struct Table {
     exact: HashMap<String, String>,
     /// Keys in lowercase, for text a mod upper-cased (section headings).
     folded: HashMap<String, String>,
-    /// Words that may stand where a pattern has a {} (directions), never alone.
+    /// Directions and sort choices inserted by the app.
     pieces: HashMap<String, String>,
     patterns: Vec<Pattern>,
 }
@@ -46,7 +47,11 @@ fn load(json: &str) -> Table {
     let folded = exact.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect();
     let mut patterns: Vec<Pattern> = strings("patterns")
         .into_iter()
-        .map(|(from, to)| Pattern { parts: from.split("{}").map(str::to_owned).collect(), to })
+        .map(|(from, to)| Pattern {
+            parts: from.split("{}").map(str::to_owned).collect(),
+            to,
+            translate_piece: matches!(from.as_str(), "Focus pane {}" | "Swap pane {}" | "pane go {}" | "pane swap {}" | "Sort agents: {}"),
+        })
         .collect();
     // The most specific first: more literal text wins.
     patterns.sort_by_key(|p| std::cmp::Reverse(p.parts.iter().map(String::len).sum::<usize>()));
@@ -70,12 +75,7 @@ pub fn normalize(code: &str) -> &'static str {
 }
 
 pub fn set_language(code: &str) {
-    *CURRENT.write().unwrap() = normalize(code).to_owned();
-}
-
-pub fn language() -> String {
-    let c = CURRENT.read().unwrap();
-    if c.is_empty() { "en".into() } else { c.clone() }
+    *CURRENT.write().unwrap() = normalize(code);
 }
 
 /// Puts the translator where mods' text goes through it.
@@ -119,9 +119,14 @@ fn lookup(t: &Table, text: &str) -> Option<String> {
             let mut it = found.into_iter();
             for (i, piece) in p.to.split("{}").enumerate() {
                 if i > 0 {
-                    // A piece that is itself text (a state word) is translated too.
                     let v = it.next().unwrap_or("");
-                    out.push_str(&t.pieces.get(v).cloned().or_else(|| lookup(t, v)).unwrap_or_else(|| v.to_owned()));
+                    // Captures normally contain user data, such as names and paths.
+                    let value = if p.translate_piece {
+                        t.pieces.get(v).map(String::as_str).unwrap_or(v)
+                    } else {
+                        v
+                    };
+                    out.push_str(value);
                 }
                 out.push_str(piece);
             }
@@ -131,43 +136,19 @@ fn lookup(t: &Table, text: &str) -> Option<String> {
     None
 }
 
-fn dump(text: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let Ok(path) = std::env::var("HERDR_I18N_DUMP") else { return };
-    if !text.chars().any(|c| c.is_alphabetic()) {
-        return;
-    }
-    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
-    if seen.insert(text.to_owned()) {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{}", serde_json::to_string(text).unwrap_or_default());
-        }
-    }
-}
-
 /// What to draw for `text` in the chosen language: `None` keeps it as written.
 pub fn translate(text: &str) -> Option<String> {
-    let code = language();
-    let Some(table) = table_for(&code) else {
-        return None;
-    };
+    let code = *CURRENT.read().unwrap();
+    let table = table_for(code)?;
     // Keep the padding a mod put around a phrase.
     let core = text.trim();
     if core.is_empty() {
         return None;
     }
-    match lookup(table, core) {
-        Some(s) => {
-            let lead = &text[..text.len() - text.trim_start().len()];
-            let trail = &text[text.trim_end().len()..];
-            Some(format!("{lead}{s}{trail}"))
-        }
-        None => {
-            dump(core);
-            None
-        }
-    }
+    let translated = lookup(table, core)?;
+    let lead = &text[..text.len() - text.trim_start().len()];
+    let trail = &text[text.trim_end().len()..];
+    Some(format!("{lead}{translated}{trail}"))
 }
 
 #[cfg(test)]
@@ -218,13 +199,21 @@ mod tests {
     #[test]
     fn korean_keeps_spacing_and_reads_naturally() {
         let t = table_for("ko").unwrap();
-        // A captured piece keeps its leading space, so the sentences stay apart.
         assert_eq!(lookup(t, "Up to date. Checked at 03:00.").as_deref(), Some("최신 버전입니다. 03:00에 확인됨."));
         // The `{}` in the status bar is a key, not a count.
         assert_eq!(lookup(t, "Ctrl+Shift+P  commands").as_deref(), Some("Ctrl+Shift+P  명령"));
         // The plural `s` piece disappears in Korean.
         assert_eq!(lookup(t, "earlier: 3 quiet spaces ▾").as_deref(), Some("이전: 조용한 스페이스 3개 ▾"));
+        assert_eq!(lookup(t, "earlier: 1 quiet space ▾").as_deref(), Some("이전: 조용한 스페이스 1개 ▾"));
         assert_eq!(lookup(t, "Idle").as_deref(), Some("대기 중"));
         assert_eq!(lookup(t, "pane go left").as_deref(), Some("왼쪽 패널(pane)로 이동"));
+    }
+
+    #[test]
+    fn substitutions_preserve_user_content() {
+        let t = table_for("ko").unwrap();
+        assert_eq!(lookup(t, "Renamed Files to left.").as_deref(), Some("Files의 이름을 left(으)로 변경했습니다."));
+        assert_eq!(lookup(t, "Commit failed: No matches").as_deref(), Some("커밋 실패: No matches"));
+        assert_eq!(lookup(t, "Sort agents: Priority").as_deref(), Some("에이전트 정렬: 우선순위"));
     }
 }

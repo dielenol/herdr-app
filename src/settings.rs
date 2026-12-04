@@ -1347,6 +1347,15 @@ mod tests {
         assert_eq!(Settings::compose(&person, &win98.look, true).theme, "ink");
     }
 
+    #[test]
+    fn interface_language_is_opt_in_and_normalized() {
+        let look = crate::layout::Look::default();
+        for (json, expected) in [("{}", "en"), (r#"{"language":"KO"}"#, "ko"), (r#"{"language":"fr"}"#, "en")] {
+            let person = parse_person(json).unwrap();
+            assert_eq!(Settings::compose(&person, &look, false).language, expected);
+        }
+    }
+
     /// The guide agents read (written to the home folder) explains every
     /// settings.json key.
     #[test]

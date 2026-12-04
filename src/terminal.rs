@@ -1110,7 +1110,7 @@ impl TerminalView {
         let input = if let Some(input) = self.search_input.clone() {
             input
         } else {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(herdr_shell::translate_text("Find in terminal")));
+            let input = cx.new(|cx| InputState::new(window, cx));
             cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     this.search_query = input.read(cx).value().to_string();
@@ -3301,6 +3301,12 @@ impl Render for TerminalView {
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
         let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
+        if let Some(input) = &search_input {
+            let placeholder = SharedString::from(herdr_shell::translate_text("Find in terminal"));
+            if input.read(cx).presentation().placeholder() != &placeholder {
+                input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+            }
+        }
         let search_progress = self.grid.borrow().vt.search_progress();
         let search_label = if self.search_query.is_empty() {
             String::new()
