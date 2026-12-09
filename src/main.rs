@@ -180,7 +180,7 @@ fn main() {
         return;
     }
     #[cfg(target_os = "macos")]
-    if let Some(updater) = korean_updater {
+    if let Some(updater) = korean_updater && !update::disabled_by_env() {
         korean_update::start(&updater);
     }
 
