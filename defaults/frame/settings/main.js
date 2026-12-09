@@ -1106,17 +1106,19 @@ export default class Settings extends View {
     }
     const core = u.off_because
       ? ["In-app core updates are off.", null]
-      : c.managed
-        ? [`Managed by ${c.managed}.${c.ready ? ` ${c.ready} is available.` : ""}`, null]
-        : c.updating
-          ? ["Updating… your terminals keep running.", null]
-          : c.error
-            ? [`The update failed: ${c.error}`, primary("st-core-retry", "Try again", () => run("app.update_core"))]
-            : c.ready
-              ? [`${c.ready} is available. Your terminals keep running through the update.`, primary("st-core-update", "Update herdr-core", () => run("app.update_core"))]
-              : checks
-                ? [null, null]
-                : [localRebuilds ? "This edition uses your installed herdr-core." : "This build does not check for new core releases.", null];
+      : !checks && localRebuilds
+        ? ["This edition uses your installed herdr-core.", null]
+        : c.managed
+          ? [`Managed by ${c.managed}.${c.ready ? ` ${c.ready} is available.` : ""}`, null]
+          : c.updating
+            ? ["Updating… your terminals keep running.", null]
+            : c.error
+              ? [`The update failed: ${c.error}`, primary("st-core-retry", "Try again", () => run("app.update_core"))]
+              : c.ready
+                ? [`${c.ready} is available. Your terminals keep running through the update.`, primary("st-core-update", "Update herdr-core", () => run("app.update_core"))]
+                : checks
+                  ? [null, null]
+                  : ["This build does not check for new core releases.", null];
 
     const descriptions = {
       auto: "Checks hourly and installs downloaded updates when you quit or restart.",
@@ -1134,10 +1136,10 @@ export default class Settings extends View {
         this.row(t, "Check for updates", result, check),
       ])))
       .child(this.group(t, "Herdr", [
-        this.row(t, `Herdr ${a.version}`, [app[0], staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
+        this.row(t, `Herdr ${a.version}`, [app[0], staged].filter(Boolean).map(text => frameText(text)).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
           .child(this.button(t, "st-whats-new", "What's new", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
           .when(Boolean(app[1]), (el) => el.child(app[1]))
-          .when(Boolean(ready), (el) => el.child(primary("st-app-update", "Restart to update", () => run("app.update"))))),
+          .when(Boolean(ready), (el) => el.child(primary("st-app-update", "Restart to update", () => run("app.update")))), { aboutMode: "verbatim" }),
       ]))
       .child(this.group(t, "herdr-core", [
         this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()),

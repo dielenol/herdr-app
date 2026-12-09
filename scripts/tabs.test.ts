@@ -16,8 +16,10 @@ class Element {
   constructor() {
     const proxy: Element = new Proxy(this, {
       get: (target, key: string) => key in target ? Reflect.get(target, key) : (...args: unknown[]) => {
-        if (key === "child") target.nodes.push(args[0] as Element);
-        else if (key === "children") target.nodes.push(...(args[0] as Element[]));
+        if (key === "child") {
+          if (typeof args[0] === "string") target.calls.text = args;
+          target.nodes.push(args[0] as Element);
+        } else if (key === "children") target.nodes.push(...(args[0] as Element[]));
         else if (key === "when") { if (args[0]) (args[1] as (el: Element) => void)(proxy); }
         else target.calls[key] = args;
         return proxy;
@@ -191,7 +193,7 @@ function sheetTabs(tabIds: string[], hidden?: string[]) {
   };
   const path = { move_to: () => path, line_to: () => path, close: () => path, build() {} };
   const globals = {
-    ...values, v_flex: element,
+    ...values, v_flex: element, herdr: { translateText: (text: string) => text },
     spaces: () => ids.length ? [{ active: true, tabs: ids.map(id => ({ id, named: true, name: id })) }] : [],
     props: () => ({ hidden }), closeOverlay() {},
     run: (_command: string, { id }: { id: string }) => picked.push(id),
@@ -292,4 +294,12 @@ test("a long overflow menu scrolls to the keyboard selection in both directions"
   for (const key of ["up", "down", "down", "up", "up", "enter"]) press({ key }, sheet.cx);
   expect(sheet.scrolledTo).toEqual([11, 0, 1, 0, 11]);
   expect(sheet.picked).toEqual(["tab-11"]);
+});
+
+test("user tab names stay verbatim in both the strip and the overflow menu", () => {
+  const ids = ["Settings"];
+  for (const [hidden, rowId] of [[undefined, "tab-Settings"], [ids, "hidden-tab-Settings"]] as const) {
+    const row = sheetTabs(ids, hidden).render().findById(rowId)!;
+    expect(row.nodes.find(node => node.calls?.text?.[0] === "Settings")?.calls.text).toEqual(["Settings", "verbatim"]);
+  }
 });

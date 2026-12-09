@@ -999,6 +999,9 @@ What's about the user, never a look:
   other than `0` or `false` overrides the setting and disables in-app updates.
   On macOS, Finder and Dock launches don’t inherit shell environment variables.
   Set `"updates": "off"` in `settings.json` for GUI installs, including Homebrew casks.
+  The local Korean macOS bundle checks for a new release on launch, at most once
+  a day. It rebuilds the app with its Korean patches and uses your installed
+  herdr-core. Settings shows this alongside the installed versions.
   Package-managed cores stay with their package manager; Settings shows available releases.
   A core update error can be dismissed with its × or `overlay.close {id:"core-update-error"}`
   until the error changes or the update recovers.

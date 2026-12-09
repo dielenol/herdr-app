@@ -272,7 +272,7 @@ def main():
     modes = parser.add_subparsers(dest="action", required=True)
     installer = modes.add_parser("install", help="install an existing local build")
     installer.add_argument("binary", type=Path)
-    installer.add_argument("--patch-base", default="v0.1.20")
+    installer.add_argument("--patch-base", default="v0.1.21")
     modes.add_parser("check", help="compare the installed version with upstream")
     modes.add_parser("update", help="build and install a newer stable upstream release")
     modes.add_parser("auto", help="run the background launch check")

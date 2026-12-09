@@ -3553,7 +3553,7 @@ impl Render for TerminalView {
                                 .text_color(color("foreground"))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(div().flex_none().size(px(6.0)).rounded_full().bg(color("accent")))
-                                .child(div().min_w_0().truncate().child("Another client is controlling this pane"))
+                                .child(div().min_w_0().truncate().child(herdr_shell::translate_text("Another client is controlling this pane")))
                                 .child(
                                     div()
                                         .id("fit-terminal")
@@ -3567,7 +3567,7 @@ impl Render for TerminalView {
                                             this.focus.focus(window, cx);
                                             this.grid.borrow().request_fit();
                                         }))
-                                        .child("Click to fit"),
+                                        .child(herdr_shell::translate_text("Click to fit")),
                                 ),
                         ),
                 )

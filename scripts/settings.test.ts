@@ -87,6 +87,7 @@ function activeLayout(tree: Rendered, name: string) {
   return section!;
 }
 
+let updateState: Record<string, unknown> = { core: { version: "0.1.22" } };
 let record = false;
 let translateText = (text: string) => text;
 let platform = "linux";
@@ -103,7 +104,8 @@ const values: Record<string, any> = {
   svg: makeElement,
   Popup: { new: makeElement },
   window: () => ({ platform }),
-  updates: () => ({ core: { version: "0.1.22" } }),
+  updates: () => updateState,
+  rebuildsOnLaunch: () => false,
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   exec: async () => {
     if (wslList instanceof Error) throw wslList;
@@ -420,4 +422,26 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("Settings translates a new download and a staged restart separately", () => {
+  const originalUpdates = updateState;
+  record = true;
+  try {
+    updateState = { mode: "notify", app: { updates: true, available: "0.1.3", ready: "0.1.2" }, core: {} };
+    const translations: Record<string, string> = {
+      "0.1.3 is available.": "0.1.3 버전으로 업데이트할 수 있습니다.",
+      "0.1.2 is ready. Restart to install it.": "0.1.2 버전이 준비되었습니다. 다시 시작하면 설치됩니다.",
+    };
+    translateText = (text) => translations[text] ?? text;
+    const view = new Settings();
+    const tree = view.updates({});
+    expect([...renderedItems(tree)]).toContain("0.1.3 버전으로 업데이트할 수 있습니다. 0.1.2 버전이 준비되었습니다. 다시 시작하면 설치됩니다.");
+    expect(control(tree, "st-app-download")).toBeDefined();
+    expect(control(tree, "st-app-update")).toBeDefined();
+  } finally {
+    updateState = originalUpdates;
+    translateText = (text) => text;
+    record = false;
+  }
 });

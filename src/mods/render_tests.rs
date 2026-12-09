@@ -1414,14 +1414,16 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
             assert_eq!(tree.matches("st-check-updates").count(), usize::from(app != "source"), "{tree}");
         }
     }
-    let mut p = props();
-    p["section"] = json!("updates");
-    let mut values = fixture(true, p, updates("source", "current"));
-    values.insert("rebuildsOnLaunch".into(), Value::Bool(true));
-    let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
-    assert!(tree.contains("at most once a day") && tree.contains("Korean patches"), "{tree}");
-    assert!(tree.contains("This edition uses your installed herdr-core."), "{tree}");
-    assert!(!tree.contains("check-app") && !tree.contains("every hour"), "{tree}");
+    for core in ["current", "managed"] {
+        let mut p = props();
+        p["section"] = json!("updates");
+        let mut values = fixture(true, p, updates("source", core));
+        values.insert("rebuildsOnLaunch".into(), Value::Bool(true));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+        assert!(tree.contains("at most once a day") && tree.contains("Korean patches"), "{tree}");
+        assert!(tree.contains("This edition uses your installed herdr-core."), "{tree}");
+        assert!(!tree.contains("st-check-updates") && !tree.contains("Update mode"), "{tree}");
+    }
     for (checking, checked, asked) in [
         (false, None, false), (false, None, true),
         (true, None, false), (true, None, true),
