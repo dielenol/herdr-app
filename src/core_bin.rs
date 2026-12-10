@@ -200,13 +200,10 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = crate::spawn::detached_command(shell)
-        .args(["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    use crate::spawn::Output;
+    let mut child = crate::spawn::spawn_detached(
+        shell, ["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""], None, Output::Piped, Output::Null,
+    ).ok()?;
     // A slow or interactive shell profile must not hold up the app.
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -215,6 +212,7 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
             return None;
         }
         std::thread::sleep(Duration::from_millis(20));

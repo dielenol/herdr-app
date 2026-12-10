@@ -1,7 +1,6 @@
 //! Local Korean macOS bundle and its independent source updater.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -51,14 +50,8 @@ pub unsafe fn prepare() -> Option<PathBuf> {
 }
 
 pub fn start(script: &Path) {
-    match crate::spawn::detached_command("/usr/bin/python3")
-        .arg(script)
-        .arg("auto")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    use crate::spawn::Output;
+    match crate::spawn::spawn_detached("/usr/bin/python3", [script, Path::new("auto")], None, Output::Null, Output::Null) {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

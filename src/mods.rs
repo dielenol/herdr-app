@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, all(test, target_os = "linux")))]
 use std::process::Stdio;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
@@ -1083,6 +1084,7 @@ fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn wsl_host_command(args: &[String], cwd: Option<&str>) -> Result<std::process::Command, String> {
     let cwd = match cwd {
         Some(path) => crate::wsl::host_path_if_active(Path::new(path))?,
@@ -1102,26 +1104,30 @@ pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, 
     let wsl_host = cfg!(windows) && (command.eq_ignore_ascii_case("wsl.exe") || command.eq_ignore_ascii_case("wsl"));
     // The core may have no `hc` link beside it (a Windows zip has only herdr-core.exe).
     let program = if command == "hc" { crate::core_bin::path() } else { PathBuf::from(command) };
-    let mut cmd = if wsl_host {
-        wsl_host_command(args, cwd.as_deref())?
-    } else if crate::wsl::active().is_some() {
-        let mut c = crate::wsl::command(program, cwd.as_deref());
-        c.args(args);
-        c
-    } else {
-        let mut c = crate::spawn::detached_command(program);
-        c.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
-        c
+    let spawn_local = || {
+        use crate::spawn::Output;
+        let dir = cwd.as_deref().map(PathBuf::from).unwrap_or_else(home);
+        crate::spawn::spawn_detached(&program, args, Some(&dir), Output::Piped, Output::Piped)
     };
+    #[cfg(windows)]
+    let spawned = if wsl_host || crate::wsl::active().is_some() {
+        let mut cmd = if wsl_host {
+            wsl_host_command(args, cwd.as_deref())?
+        } else {
+            let mut cmd = crate::wsl::command(&program, cwd.as_deref());
+            cmd.args(args);
+            cmd
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+    } else {
+        spawn_local()
+    };
+    #[cfg(not(windows))]
+    let spawned = spawn_local();
+    let mut child = spawned.map_err(|e| format!("cannot run {command}: {e}"))?;
     // Only distro listings use wsl.exe's legacy UTF-16 output. Guest programs
     // return their own bytes, including legitimate UTF-8 NULs and CRLFs.
     let wsl_list = wsl_host && args.first().is_some_and(|a| a == "--list" || a == "-l");
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run {command}: {e}"))?;
     // Bounded: a chatty command can't fill memory; the rest is drained and dropped.
     let drain = move |r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
