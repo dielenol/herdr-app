@@ -1222,11 +1222,6 @@ impl TerminalView {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_field_focused(window, cx) && ev.keystroke.key == "escape" {
-            self.close_search(window, cx);
-            cx.stop_propagation();
-            return;
-        }
         if self.find_field_focused(window, cx) {
             // The input entity owns text editing and Enter navigation; never
             // leak its keystrokes into the shell running in this terminal.
@@ -3332,6 +3327,12 @@ impl Render for TerminalView {
             .relative()
             // Below 1, the layout's background shows through (cells a program colors stay solid).
             .bg(hsla(vt::theme().bg).opacity(crate::settings::get().terminal_opacity))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() && this.find_field_focused(window, cx) {
+                    this.close_search(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, a: &herdr_shell::action::ShellAction, window, cx| {
                 if this.find_field_focused(window, cx) {
                     let action: Option<Box<dyn gpui::Action>> = match a.id() {
@@ -3347,8 +3348,8 @@ impl Render for TerminalView {
                 }
                 // `send:<text>` bindings from keys.json type into this terminal.
                 match a.id().strip_prefix("send:") {
-                    Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
-                    Some(text) => this.send(text.as_bytes()),
+                    Some(text) if !text.is_empty() && !this.find_field_focused(window, cx) => this.send(text.as_bytes()),
+                    Some(_) => cx.stop_propagation(),
                     None => cx.propagate(),
                 }
             }))
@@ -3530,7 +3531,7 @@ impl Render for TerminalView {
                 d.child(
                     div()
                         .absolute()
-                        .top(if search_input.is_some() { px(52.0) } else { px(8.0) })
+                        .top(if search_input.is_some() { px(60.0) } else { px(8.0) })
                         .left_2()
                         .right_2()
                         .flex()
@@ -3579,24 +3580,44 @@ impl Render for TerminalView {
                         .id(SharedString::from(format!("find-bar-{address}")))
                         .debug_selector(|| "find-bar".to_owned())
                         .absolute()
-                        .top_2()
-                        .left_0()
+                        .top_3()
+                        .left_3()
                         .right_0()
                         .ml_auto()
-                        .mr_2()
+                        .mr_4()
                         .max_w(px(460.0))
-                        .min_h(px(38.0))
+                        .min_h(px(40.0))
                         .items_center()
                         .justify_end()
                         .overflow_hidden()
-                        .px_1()
+                        .px_2()
+                        .py_1()
                         .rounded_md()
                         .border_1()
                         .border_color(crate::settings::color("border"))
                         .bg(crate::settings::color("popover"))
                         .shadow_md()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex_1().min_w(px(48.0)).self_stretch().child(Input::new(&input)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(48.0))
+                                .self_stretch()
+                                .pl_1p5()
+                                .pr_1()
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    if !this.find_field_focused(window, cx) {
+                                        this.focus_search_input(window, cx);
+                                    }
+                                }))
+                                // Input's Escape binding is dispatched before raw key events.
+                                .capture_action(cx.listener(|this, _: &gpui_base::input::Escape, window, cx| {
+                                    this.close_search(window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(div().debug_selector(|| "find-input".to_owned()).size_full().child(Input::new(&input))),
+                        )
                         .when(!search_label.is_empty(), |bar| {
                             bar.child(
                                 div()
@@ -3623,7 +3644,7 @@ impl Render for TerminalView {
                                 .id(SharedString::from(format!("find-next-{address}")))
                                 .debug_selector(|| "find-up".to_owned())
                                 .flex_none()
-                                .ml_1()
+                                .ml_1p5()
                                 .w(px(26.0))
                                 .h(px(26.0))
                                 .flex()
@@ -4149,6 +4170,76 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         root.read_with(cx, |root, cx| assert!(!root.0.read(cx).search_open));
+    }
+
+    #[gpui::test]
+    fn bound_escape_only_closes_find_when_the_input_has_focus(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        use herdr_shell::action::ShellAction;
+
+        cx.update(gpui_base::init);
+        cx.update(|app| app.bind_keys([KeyBinding::new("escape", ShellAction::new("send:"), Some("Terminal"))]));
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx)
+        });
+        terminal.update_in(cx, |terminal, window, cx| terminal.open_search(window, cx));
+        cx.simulate_keystrokes("shift-escape");
+        terminal.read_with(cx, |terminal, _| assert!(terminal.search_open, "only plain Escape closes Find"));
+        cx.simulate_keystrokes("escape");
+        terminal.read_with(cx, |terminal, _| {
+            assert!(!terminal.search_open, "Escape should close the focused find field");
+            assert!(terminal.typed_at.get().is_none(), "find field Escape sent terminal input");
+        });
+
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.open_search(window, cx);
+            terminal.focus.focus(window, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.search_open, "Escape in the terminal closed Find");
+            assert!(terminal.typed_at.get().is_none(), "the empty send: binding sent terminal input");
+        });
+    }
+
+    #[gpui::test]
+    fn find_bar_keeps_space_around_the_pane_and_input(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        cx.update(gpui_base::init);
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx)
+        });
+        terminal.update_in(cx, |terminal, window, cx| terminal.open_search(window, cx));
+        for width in [320.0, 800.0] {
+            cx.simulate_resize(size(px(width), px(180.0)));
+            cx.run_until_parked();
+            let viewport = cx.update(|window, _| window.viewport_size());
+            assert_eq!(viewport.width, px(width));
+            let bar = cx.debug_bounds("find-bar").unwrap();
+            let input = cx.debug_bounds("find-input").unwrap();
+            assert!(bar.top() >= px(12.0) && bar.left() >= px(12.0), "{bar:?}");
+            assert!(viewport.width - bar.right() >= px(16.0), "{bar:?}");
+            assert!(bar.size.height >= px(40.0), "{bar:?}");
+            assert!(input.left() - bar.left() >= px(12.0), "{input:?} inside {bar:?}");
+        }
+
+        terminal.update_in(cx, |terminal, window, cx| terminal.focus.focus(window, cx));
+        let input = cx.debug_bounds("find-input").unwrap();
+        cx.simulate_click(point(input.left() - px(3.0), input.center().y), Modifiers::none());
+        terminal.update_in(cx, |terminal, window, cx| assert!(terminal.find_field_focused(window, cx)));
+        cx.simulate_keystrokes("n e e d l e");
+        let field = terminal.read_with(cx, |terminal, _| terminal.search_input.clone().unwrap());
+        let caret = |cx: &mut VisualTestContext, offset| {
+            field.read_with(cx, |field, _| field.range_to_bounds(&(offset..offset)).unwrap().center())
+        };
+        let (start, end) = (caret(cx, 1), caret(cx, 4));
+        cx.simulate_click(start, Modifiers::none());
+        assert_eq!(field.read_with(cx, |field, _| field.selected_range()), 1..1);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        assert_eq!(field.read_with(cx, |field, _| field.selected_range()), 1..4);
     }
 
     #[gpui::test]
