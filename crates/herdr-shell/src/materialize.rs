@@ -798,15 +798,13 @@ fn materialize_node(
     let frame_text = apply_loops(&behavior, &mut refinement, window, cx);
     // HERDR: for hosted spinners (see `Spin`).
     let _fade = Fade::enter(&refinement, &states);
-    if matches!(
-        component,
-        Component::Popover(_)
-            | Component::HoverCard(_)
-            | Component::Popup(_)
-            | Component::Select(_)
-            | Component::Combobox(_)
-            | Component::DatePicker(..)
-    ) {
+    let may_cover_spinner = match component {
+        Component::Popover(_) => behavior.open != Some(false),
+        Component::HoverCard(_) | Component::Popup(_) | Component::Select(_)
+        | Component::Combobox(_) | Component::DatePicker(..) => true,
+        _ => false,
+    };
+    if may_cover_spinner {
         KEEP_INLINE.with(|o| o.set(true));
     }
     let inherited = refinement.text.color.unwrap_or(inherited);
@@ -4151,6 +4149,36 @@ mod motion_identity_tests {
             should_dispatch_hover(true, Some(bounds), point(px(50.), px(60.))),
             "hover entries remain dispatchable"
         );
+    }
+
+    #[gpui::test]
+    fn popover_open_state_controls_inline_spinners(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let view = cx.update(|cx| cx.new(|_| ()));
+        cx.add_empty_window().update(|window, cx| {
+            let view = view.entity_id();
+            show_spins_of(view);
+            // Rebuild the same hosted view as its popover opens and closes.
+            for (open, inline, rebuild) in [
+                (Some(false), false, false),
+                (Some(true), true, true),
+                (Some(false), false, false),
+                (None, true, true),
+            ] {
+                let mut arena = SpecArena::new();
+                let popover = arena.push(Component::Popover("menu".into()));
+                let trigger = arena.push(Component::Div);
+                arena.push_op(popover, SpecOp::Slot("trigger", trigger)).unwrap();
+                if let Some(open) = open {
+                    arena.push_op(popover, SpecOp::Method("open", smallvec::smallvec![Bridged::Bool(open)])).unwrap();
+                }
+                let (_, again) = build_view(view, true, || materialize_subtree(&runtime, &arena, popover, window, cx));
+                assert_eq!(INLINE.with(|s| s.borrow().contains(&view)), inline);
+                assert_eq!(again, rebuild);
+            }
+            forget_spins(view);
+        });
     }
 
     #[test]
