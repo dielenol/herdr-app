@@ -1814,6 +1814,29 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().input_handler.take()
     }
 
+    // HERDR: AppKit can synchronously call unmarkText, setMarkedText or
+    // insertText. Keep both the lock and the handler out of those callbacks:
+    // the app is already borrowed and the next field must not see this text.
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        if change != gpui::TextInputStateChange::FocusLost {
+            return;
+        }
+        let (view, handler) = {
+            let mut state = self.0.lock();
+            (state.native_view, state.input_handler.take())
+        };
+        // SAFETY: This window owns the live GPUI view on the AppKit thread.
+        unsafe {
+            let input_context: *mut AnyObject = msg_send![view.as_ptr(), inputContext];
+            if !input_context.is_null() {
+                let _: () = msg_send![input_context, discardMarkedText];
+            }
+        }
+        if let Some(handler) = handler {
+            self.0.lock().input_handler = Some(handler);
+        }
+    }
+
     fn prompt(
         &self,
         level: PromptLevel,

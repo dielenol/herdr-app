@@ -816,8 +816,18 @@ impl TerminalView {
         self.shown_in.set(FRAME.load(Ordering::Relaxed));
     }
 
+    // The preedit belongs to this PTY. Take it before sending so hiding the
+    // pane and rendering a focus change cannot commit the same text twice.
+    fn commit_marked_text(&self) {
+        let marked = self.grid.borrow_mut().marked.take();
+        if let Some(text) = marked {
+            self.send(text.as_bytes());
+        }
+    }
+
     /// A hidden pane cannot render its focus loss.
     pub fn blur(&mut self) {
+        self.commit_marked_text();
         self.focus_seen = true;
         self.pending_focus = false;
         if self.was_focused {
@@ -3259,6 +3269,9 @@ impl Render for TerminalView {
         let terminal_focused = self.focus.is_focused(window);
         if terminal_focused {
             self.search_keys = false;
+        } else if self.was_focused {
+            // The find field keeps core focus but owns a separate IME session.
+            self.commit_marked_text();
         }
         let search_focused = self.find_field_focused(window, cx);
         // The find input is part of this terminal's interaction, not a loss of
@@ -4634,6 +4647,208 @@ mod tests {
         assert_eq!(selected_row(cx), vec![0], "the second press up is the older match");
         click(cx, "find-down");
         assert_eq!(selected_row(cx), vec![2]);
+    }
+
+    #[gpui::test]
+    fn terminal_blur_commits_marked_text_once_before_the_pane_is_hidden(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        cx.update(gpui_base::init);
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx));
+        terminal.update_in(cx, |term, window, cx| {
+            term.grid.borrow_mut().channel = Some(7);
+            term.replace_and_mark_text_in_range(None, "한", None, window, cx);
+            assert_eq!(term.grid.borrow().marked.as_deref(), Some("한"));
+            assert!(term.typed_at.get().is_none());
+            term.blur();
+            assert!(term.grid.borrow().marked.is_none());
+            assert!(term.typed_at.replace(None).is_some(), "the pending syllable was not sent");
+            term.blur();
+            assert!(term.typed_at.get().is_none(), "a second blur sent it again");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn korean_composition_survives_window_deactivation_until_late_commit(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui_base::input::TextareaState;
+
+        cx.update(gpui_base::init);
+        let (draft, cx) = cx.add_window_view(TextareaState::new);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let _subscription = cx.update(|_, cx| cx.subscribe(&draft, move |_, event: &InputEvent, _| match event {
+            InputEvent::Change => seen.borrow_mut().push("change"),
+            InputEvent::Blur => seen.borrow_mut().push("blur"),
+            _ => {}
+        }));
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        draft.update_in(cx, |input, window, cx| input.focus(window, cx));
+        draw(cx);
+        draft.update_in(cx, |input, window, cx| {
+            assert!(window.is_window_active());
+            input.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        });
+        draw(cx);
+        cx.deactivate_window();
+        draw(cx);
+        draft.update_in(cx, |input, window, cx| {
+            assert!(!window.is_window_active() && input.focus_handle(cx).is_focused(window));
+            let marked = input.marked_text_range(window, cx);
+            // AppKit can deliver insertText: with no replacement range after blur.
+            input.replace_text_in_range(None, "한", window, cx);
+            assert_eq!(input.value(), "한");
+            assert_eq!(marked, Some(0..1));
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        assert_eq!(&*events.borrow(), &["blur", "change"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn korean_composition_commits_on_reactivation_if_focus_moved_while_inactive(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui_base::input::TextareaState;
+
+        struct Root(Entity<TextareaState>, FocusHandle);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone()).child(div().track_focus(&self.1))
+            }
+        }
+
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|window, cx| Root(
+            cx.new(|cx| TextareaState::new(window, cx)),
+            cx.focus_handle(),
+        ));
+        let (draft, other) = root.read_with(cx, |root, _| (root.0.clone(), root.1.clone()));
+        let changes = Rc::new(Cell::new(0));
+        let seen = changes.clone();
+        let _subscription = cx.update(|_, cx| cx.subscribe(&draft, move |_, event: &InputEvent, _| {
+            if matches!(event, InputEvent::Change) { seen.set(seen.get() + 1); }
+        }));
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        draft.update_in(cx, |input, window, cx| input.focus(window, cx));
+        draw(cx);
+        draft.update_in(cx, |input, window, cx| {
+            assert!(window.is_window_active() && input.focus_handle(cx).is_focused(window));
+            input.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        });
+        draw(cx);
+        cx.deactivate_window();
+        draw(cx);
+        cx.update(|window, cx| other.focus(window, cx));
+        draw(cx);
+        draft.update_in(cx, |input, window, cx| {
+            assert!(!window.is_window_active() && other.is_focused(window));
+            assert_eq!(input.marked_text_range(window, cx), Some(0..1));
+        });
+        assert_eq!(changes.get(), 0);
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        draw(cx);
+        draft.update_in(cx, |input, window, cx| {
+            assert!(window.is_window_active() && other.is_focused(window));
+            assert_eq!(input.marked_text_range(window, cx), None);
+            assert_eq!(input.value(), "한");
+        });
+        assert_eq!(changes.get(), 1);
+        draft.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "a", window, cx);
+            assert_eq!(input.value(), "한a");
+        });
+    }
+
+    #[gpui::test]
+    fn korean_composition_stays_with_its_terminal_or_textarea(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui_base::input::TextareaState;
+
+        struct Root(Entity<TerminalView>, Entity<TextareaState>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().flex_col()
+                    .child(div().flex_1().child(self.0.clone()))
+                    .child(div().h(px(80.)).child(self.1.clone()))
+            }
+        }
+
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|window, cx| Root(
+            cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx)),
+            cx.new(|cx| TextareaState::new(window, cx)),
+        ));
+        // GPUI dispatches focus/blur listeners only for an active test window.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (terminal, draft) = root.read_with(cx, |root, _| (root.0.clone(), root.1.clone()));
+        let changes = Rc::new(Cell::new(0));
+        let seen = changes.clone();
+        let _subscription = cx.update(|_, cx| cx.subscribe(&draft, move |_, event: &InputEvent, _| {
+            if matches!(event, InputEvent::Change) { seen.set(seen.get() + 1); }
+        }));
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        terminal.update_in(cx, |term, window, cx| term.focus.focus(window, cx));
+        draw(cx);
+        terminal.update_in(cx, |term, window, cx| {
+            term.grid.borrow_mut().channel = Some(7);
+            term.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        });
+        draw(cx);
+        terminal.read_with(cx, |term, _| assert!(term.typed_at.get().is_none(), "repaint committed the preedit"));
+        draft.update_in(cx, |input, window, cx| input.focus(window, cx));
+        draw(cx);
+        terminal.read_with(cx, |term, _| {
+            assert!(term.grid.borrow().marked.is_none());
+            assert!(term.typed_at.replace(None).is_some());
+        });
+        draft.update_in(cx, |input, window, cx| {
+            assert!(window.is_window_active() && input.focus_handle(cx).is_focused(window));
+            assert_eq!(input.value(), "");
+            input.replace_and_mark_text_in_range(None, "글", None, window, cx);
+        });
+        draw(cx);
+        assert_eq!(changes.get(), 0);
+        terminal.update_in(cx, |term, window, cx| term.focus.focus(window, cx));
+        draw(cx);
+        assert_eq!(changes.get(), 1, "blur must report the last syllable");
+        draft.update_in(cx, |input, window, cx| {
+            assert_eq!(input.value(), "글");
+            assert!(input.marked_text_range(window, cx).is_none());
+            input.unmark_text(window, cx);
+        });
+        assert_eq!(changes.get(), 1, "a late unmark reported the same draft again");
+        terminal.update_in(cx, |term, window, cx| {
+            assert!(term.typed_at.get().is_none(), "the draft reached the PTY");
+            term.replace_and_mark_text_in_range(None, "말", None, window, cx);
+            term.open_search(window, cx);
+        });
+        draw(cx);
+        terminal.update_in(cx, |term, window, cx| {
+            assert!(term.find_field_focused(window, cx));
+            assert_eq!(term.search_input.as_ref().unwrap().read(cx).value(), "");
+            assert!(term.grid.borrow().marked.is_none());
+            assert!(term.typed_at.replace(None).is_some(), "find took focus without committing the preedit");
+        });
+
+        draft.update_in(cx, |input, window, cx| input.focus(window, cx));
+        draw(cx);
+        draft.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "끝", None, window, cx);
+            input.set_value("", window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        terminal.update_in(cx, |term, window, cx| term.focus.focus(window, cx));
+        draw(cx);
+        assert_eq!(changes.get(), 1, "clearing the draft must stay silent through blur");
+        draft.read_with(cx, |input, _| assert_eq!(input.value(), ""));
     }
 
     #[gpui::test]

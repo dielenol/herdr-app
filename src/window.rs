@@ -3225,15 +3225,20 @@ impl AppWindow {
         }
     }
 
+    fn implicit_close(name: &str, args: &Value) -> bool {
+        match crate::keys::current(name).as_str() {
+            "tab.close" => Self::arg(args, "id").is_none(),
+            "pane.close" => Self::arg(args, "pane").is_none(),
+            n if n.ends_with(".close-tab") || n.ends_with(".close-pane") => {
+                args.is_null() || args.as_object().is_some_and(|a| a.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     fn run_key(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         // Close the dialog holding the keyboard, not the terminal behind it.
-        let implicit_close = match crate::keys::current(name).as_str() {
-            "tab.close" => Self::arg(&args, "id").is_none(),
-            "pane.close" => Self::arg(&args, "pane").is_none(),
-            _ => false,
-        };
-        if implicit_close && self.overlays.iter().any(|o| o.kind.modal_keys())
-        {
+        if Self::implicit_close(name, &args) && self.overlays.iter().any(|o| o.kind.modal_keys()) {
             self.run("overlay.close", json!({}), window, cx);
         } else {
             self.run(name, args, window, cx);
@@ -3569,6 +3574,7 @@ impl AppWindow {
                     self.focused_block = None;
                     self.focused_pane = Some(id.clone());
                     self.synced_model_pane = self.model.focused_pane();
+                    self.close_overlay("terminal-peek", window, cx);
                     if !self.overlays.iter().any(|o| o.kind.modal_keys()) && let Some(f) = self.pane_focus(&id, cx) {
                         f.focus(window, cx);
                     }
@@ -3589,6 +3595,8 @@ impl AppWindow {
                 if !matches!(dir, "left" | "right" | "up" | "down") {
                     return self.fail(format!("{name} direction is left, right, up or down, not {dir:?}"));
                 }
+                // go syncs the destination itself, including focusable mod blocks.
+                self.close_overlay("terminal-peek", window, cx);
                 return self.go(dir, window, cx);
             }
             "pane.resize" => {
@@ -3776,7 +3784,7 @@ impl AppWindow {
             "agent.next" | "agent.prev" => {
                 let order = self.agent_order();
                 if order.is_empty() {
-                    return;
+                    return self.close_overlay("terminal-peek", window, cx);
                 }
                 let current = self.shown_agent().map(|a| self.root_agent(&a));
                 let n = order.len();
@@ -4075,7 +4083,27 @@ impl AppWindow {
                 return;
             }
         }
+        // The two early handoffs above (terminal blocks and pane.go) dismiss
+        // the peek themselves. Here the model already points at the destination.
+        if Self::navigated(name, a, self.reply.as_ref())
+            && let Some(peek) = self.overlays.iter().find(|o| o.id == "terminal-peek")
+        {
+            // Removing a layout already calls sync with the dialog gone.
+            let syncs_on_close = peek.layout.is_some();
+            self.close_overlay("terminal-peek", window, cx);
+            if syncs_on_close { return; }
+        }
         self.sync(window, cx);
+    }
+
+    fn navigated(name: &str, args: &Value, reply: Option<&Value>) -> bool {
+        if reply.is_some_and(|r| r.get("error").is_some()) { return false; }
+        match name {
+            "space.select" | "space.next" | "space.prev" | "tab.select" | "tab.next" | "tab.prev"
+            | "pane.focus" | "agent.focus" | "agent.next" | "agent.prev" | "agent.select" | "terminal.show" => true,
+            "space.new" | "tab.new" => Self::focus(args) == Some(true),
+            _ => false,
+        }
     }
 
     fn find_node_mut(&mut self, id: &str) -> Option<&mut Node> {
@@ -5463,19 +5491,26 @@ impl AppWindow {
                 .child(content);
             match o.kind {
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
-                OverlayKind::Dialog => overlays.push(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(hsla(0.0, 0.0, 0.0, 0.35))
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!o.modal, |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx))))
-                        .child(body)
-                        .into_any_element(),
-                ),
+                OverlayKind::Dialog => {
+                    let click_through = o.id == "terminal-peek" && !o.modal;
+                    overlays.push(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(hsla(0.0, 0.0, 0.0, 0.35))
+                            .when(!click_through, |d| d.occlude())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!o.modal, |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx))))
+                            .when(click_through, |d| d.on_mouse_down(MouseButton::Right, cx.listener({
+                                let id = o.id.clone();
+                                move |this, _, w, cx| this.close_overlay(&id, w, cx)
+                            })))
+                            .child(body)
+                            .into_any_element(),
+                    );
+                }
                 OverlayKind::Popup => {
                     let at = match o.top {
                         // Centered, hanging from `offset` px below the top (a drop-down from a bar).
@@ -8151,6 +8186,28 @@ export default class TestSettings extends Settings {
     }
 
     #[test]
+    fn only_untargeted_close_shortcuts_dismiss_dialogs() {
+        use serde_json::json;
+        use super::AppWindow;
+
+        for name in ["tab.close", "pane.close", "my-tabs.close-tab", "my-tabs.close-pane"] {
+            for args in [json!(null), json!({})] {
+                assert!(AppWindow::implicit_close(name, &args), "{name} {args}");
+            }
+        }
+        for (name, args) in [
+            ("tab.close", json!({"id": "tb1"})),
+            ("pane.close", json!({"pane": "p1"})),
+            ("my-tabs.close-tab:tb1", json!(null)),
+            ("my-tabs.close-pane", json!({"pane": "p1"})),
+            ("my-tabs.close-tab", json!({"confirmed": true})),
+            ("my-tabs.toggle-git", json!({})),
+        ] {
+            assert!(!AppWindow::implicit_close(name, &args), "{name} {args}");
+        }
+    }
+
+    #[test]
     fn close_keys_dismiss_the_top_dialog_without_closing_the_tab() {
         in_own_process("close_keys_dismiss_dialog");
     }
@@ -8169,11 +8226,11 @@ export default class TestSettings extends Settings {
             this.sync(window, cx);
             this.open_overlay("bottom".into(), json!({"kind": "dialog"}), window, cx);
             for kind in ["dialog", "popup"] {
-                for name in ["tab.close", "pane.close"] {
+                for name in ["tab.close", "pane.close", "my-tabs.close-tab", "my-tabs.close-pane"] {
                     let mut bindings = vec![None, Some(json!({}))];
                     if name == "tab.close" {
                         bindings.extend([Some(json!({"confirmed": true})), Some(json!({"id": null})), Some(json!({"id": null, "confirmed": true}))]);
-                    } else {
+                    } else if name == "pane.close" {
                         bindings.push(Some(json!({"pane": null})));
                     }
                     for args in bindings {
@@ -8191,6 +8248,22 @@ export default class TestSettings extends Settings {
                 }
             }
         }));
+
+        let close = if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" };
+        cx.update(|window, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(close, super::ShellAction::new("my-tabs.close-tab"), Some("Terminal"))]);
+            view.update(cx, |this, cx| {
+                this.close_overlay("bottom", window, cx);
+                this.peek_terminal("t1", window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes(close);
+        view.update_in(cx, |this, window, _| {
+            assert!(!this.overlays.iter().any(|o| o.kind.modal_keys()));
+            assert!(this.model.tab("tb1").is_some());
+            assert!(this.terms["p1"].focus.is_focused(window));
+        });
     }
 
     #[test]
@@ -8498,6 +8571,113 @@ export default class TestSettings extends Settings {
         let shown_now = new_tab(json!({ "space": "s2", "mod": "board" }), cx);
         let tab = shown_now["tab"].as_str().unwrap().to_owned();
         assert_eq!(shown(cx), ("s2".into(), tab));
+    }
+
+    #[test]
+    fn creating_a_space_or_tab_only_navigates_on_focused_success() {
+        use super::AppWindow;
+        use serde_json::json;
+
+        for name in ["space.new", "tab.new"] {
+            for args in [json!({}), json!({"focus":true})] {
+                assert!(AppWindow::navigated(name, &args, Some(&json!({"tab":"new"}))));
+                assert!(!AppWindow::navigated(name, &args, Some(&json!({"error":"spawn failed"}))));
+            }
+            assert!(!AppWindow::navigated(name, &json!({"focus":false}), Some(&json!({"tab":"new"}))));
+        }
+        assert!(!AppWindow::navigated("terminal.peek", &json!({}), None));
+    }
+
+    #[test]
+    fn successful_navigation_dismisses_the_peek_and_hands_off_the_keyboard() {
+        in_own_process("peek_navigation");
+    }
+
+    #[gpui::test]
+    fn peek_navigation(cx: &mut TestAppContext) {
+        use serde_json::json;
+        if !running_alone("peek_navigation") { return; }
+        let (view, cx) = open_window(cx, "board", "export default () => null;", json!({
+            "id":"root", "type":"row", "children":[
+                {"id":"main", "type":"block", "content":{"tab":"active"}},
+                {"id":"fixed", "type":"block", "content":{"terminal":"fixed-term"}}
+            ]
+        }));
+        view.update_in(cx, |this, window, cx| {
+            let mut tab = super::Tab::new("a", "", "left", "t1");
+            tab.root.split("left", super::Axis::Row, crate::model::pane("right", "t2"), "row".into());
+            this.model.add_space("one", "", "", tab);
+            this.model.add_tab("one", super::Tab::new("b", "", "other", "t3"));
+            this.model.add_space("two", "", "", super::Tab::new("c", "", "away", "t4"));
+            this.model.focus_pane("left");
+            for address in ["t1", "t2", "preview"] {
+                this.live.insert(address.into(), json!({"address":address}));
+            }
+            for address in ["t1", "t2"] {
+                this.model.set_word(address, Some("idle".into()), None, false);
+            }
+            this.sync(window, cx);
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        draw(cx);
+        let has_peek = |this: &super::AppWindow| this.overlays.iter().any(|o| o.id == "terminal-peek");
+        for (name, args, target) in [
+            ("pane.go", json!({"direction":"right"}), "right"),
+            ("pane.focus", json!({"pane":"left"}), "left"),
+            ("tab.next", json!({}), "other"),
+            ("tab.prev", json!({}), "left"),
+            ("tab.select", json!({"id":"b"}), "other"),
+            ("space.next", json!({}), "away"),
+            ("space.prev", json!({}), "other"),
+            ("space.select", json!({"id":"two"}), "away"),
+            ("agent.focus", json!({"terminal":"t1"}), "left"),
+            ("agent.next", json!({}), "right"),
+            ("agent.prev", json!({}), "left"),
+            ("agent.select", json!({"index":2}), "right"),
+            ("terminal.show", json!({"terminal":"t1"}), "left"),
+            ("pane.focus", json!({"terminal":"fixed-term"}), "fixed"),
+        ] {
+            view.update_in(cx, |this, window, cx| this.peek_terminal("preview", window, cx));
+            draw(cx);
+            view.update_in(cx, |this, window, cx| {
+                assert!(has_peek(this));
+                assert_eq!(this.focused_terminal(window, cx).unwrap().address, "preview");
+                let reply = this.run_as(name, args, false, window, cx);
+                assert!(reply.get("error").is_none(), "{name} {reply}");
+                assert!(!has_peek(this), "{name} left the peek open");
+            });
+            draw(cx);
+            view.update_in(cx, |this, window, _| {
+                assert_eq!(this.focused_pane.as_deref(), Some(target), "{name}");
+                assert!(this.terms[target].focus.is_focused(window), "{name} did not give {target} the keyboard");
+            });
+        }
+        view.update_in(cx, |this, window, cx| {
+            this.run("pane.focus", json!({"pane":"left"}), window, cx);
+            this.peek_terminal("preview", window, cx);
+            this.documents.entry(String::new()).or_default().available = true;
+            for (name, args) in [
+                ("pane.focus", json!({"pane":"missing"})),
+                ("pane.go", json!({"direction":"diagonal"})),
+                ("space.select", json!({"id":"missing"})),
+                ("tab.select", json!({"id":"missing"})),
+                ("agent.focus", json!({"terminal":"missing"})),
+                ("agent.select", json!({"index":99})),
+                ("tab.new", json!({"mod":"missing"})),
+                ("space.new", json!({"focus":"invalid"})),
+            ] {
+                let reply = this.run_as(name, args, false, window, cx);
+                assert!(reply.get("error").is_some(), "{name} {reply}");
+                assert!(has_peek(this), "{name} failed but closed the peek");
+                assert_eq!(this.focused_terminal(window, cx).unwrap().address, "preview");
+            }
+            let reply = this.run_as("tab.new", json!({"mod":"board", "focus":false}), false, window, cx);
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert!(has_peek(this));
+            let reply = this.run_as("tab.new", json!({"mod":"board"}), false, window, cx);
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert!(!has_peek(this));
+        });
     }
 
     #[test]
@@ -9441,6 +9621,96 @@ export default class SystemToast extends View {
         let (id, name) = notify(cx);
         assert_eq!(name, "toast");
         assert!(shown(&id, cx), "an unknown mod falls back to the shipped toast, which stays");
+    }
+
+    #[test]
+    fn only_the_terminal_peek_backdrop_passes_clicks_to_the_underlying_button() {
+        in_own_process("peek_backdrop_clicks");
+    }
+
+    #[gpui::test]
+    fn peek_backdrop_clicks(cx: &mut TestAppContext) {
+        use gpui::MouseButton::{Left, Right};
+        use serde_json::json;
+        if !running_alone("peek_backdrop_clicks") { return; }
+        let button = r#"import { View, div } from "gpui-kit";
+import { props, shared, setShared } from "herdr";
+export default class Probe extends View {
+  render() {
+    const log = (action) => setShared("probe.clicks", [...(shared("probe.clicks") ?? []), action]);
+    const id = props()?.overlay ?? "behind";
+    return div().id(id).size_full()
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); log(id + "-right"); })
+      .on_click(() => log(id));
+  }
+}
+"#;
+        let (view, cx) = open_window(cx, "probe", button, json!({
+            "id": "root", "type": "block", "content": { "mod": "probe" }
+        }));
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let outside = point(viewport.width * 0.05, viewport.height * 0.5);
+        let inside = point(viewport.width * 0.5, viewport.height * 0.5);
+        let click = |cx: &mut gpui::VisualTestContext, position, button| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_mouse_move(position, None, Default::default());
+            cx.simulate_mouse_down(position, button, Default::default());
+            cx.simulate_mouse_up(position, button, Default::default());
+            cx.run_until_parked();
+        };
+        let open = |cx: &mut gpui::VisualTestContext, id: &str| view.update_in(cx, |this, window, cx| {
+            if id == "terminal-peek" {
+                this.peek_terminal("t1", window, cx);
+            } else {
+                this.open_overlay(id.into(), json!({"kind":"dialog", "mod":"probe", "width":0.4, "height":0.4}), window, cx);
+            }
+        });
+        let dialogs = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| {
+            this.overlays.iter().filter(|o| o.kind.modal_keys()).map(|o| o.id.clone()).collect::<Vec<_>>()
+        });
+        let clicks = || crate::mods::shared("probe.clicks").unwrap_or_else(|| json!([]));
+
+        open(cx, "terminal-peek");
+        click(cx, inside, Left);
+        assert_eq!(dialogs(cx), ["terminal-peek"]);
+        assert_eq!(clicks(), json!([]));
+
+        open(cx, "mod-activity-inbox");
+        click(cx, inside, Left);
+        assert_eq!(dialogs(cx), ["terminal-peek", "mod-activity-inbox"]);
+        assert_eq!(clicks(), json!(["mod-activity-inbox"]));
+        click(cx, outside, Right);
+        assert_eq!(dialogs(cx), ["terminal-peek", "mod-activity-inbox"]);
+        assert_eq!(clicks(), json!(["mod-activity-inbox"]));
+        click(cx, outside, Left);
+        assert_eq!(dialogs(cx), ["terminal-peek"]);
+        assert_eq!(clicks(), json!(["mod-activity-inbox"]));
+
+        click(cx, outside, Left);
+        assert!(dialogs(cx).is_empty());
+        assert_eq!(clicks(), json!(["mod-activity-inbox", "behind"]));
+
+        open(cx, "confirm");
+        click(cx, outside, Left);
+        assert!(dialogs(cx).is_empty());
+        assert_eq!(clicks(), json!(["mod-activity-inbox", "behind"]));
+
+        open(cx, "terminal-peek");
+        click(cx, outside, Right);
+        assert!(dialogs(cx).is_empty());
+        assert_eq!(clicks(), json!(["mod-activity-inbox", "behind", "behind-right"]));
+
+        view.update_in(cx, |this, window, cx| {
+            this.open_overlay("terminal-peek".into(), json!({"kind":"dialog", "modal":true, "mod":"probe"}), window, cx);
+        });
+        click(cx, outside, Left);
+        click(cx, outside, Right);
+        assert_eq!(dialogs(cx), ["terminal-peek"]);
+        assert_eq!(clicks(), json!(["mod-activity-inbox", "behind", "behind-right"]));
     }
 
     #[test]

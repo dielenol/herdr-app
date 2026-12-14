@@ -1002,6 +1002,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                         input.blink_cursor.update(cx, |blink_cursor, cx| {
                             blink_cursor.start(cx);
                         });
+                    } else if input.ime_marked_range.take().is_some() {
+                        input.undo_manager.commit_transaction();
+                        input.emit_change(cx);
+                        cx.notify();
                     }
                 }
             }),
@@ -1343,10 +1347,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         let content = value.into();
+        // HERDR: A silent replacement also ends the native composition. Clearing
+        // a sent draft can race the IME's final commit, after its local mark left.
+        #[cfg(all(target_os = "macos", not(feature = "gpui-fast")))]
+        if self.ime_marked_range.is_some() || content.text().is_empty() {
+            window.discard_marked_text_for(&self.focus_handle);
+        }
         self.inline_tokens = None;
         self.undo_manager.set_ignoring(true);
         self.emit_events = false;
         self.replace_text(content.text().clone(), window, cx);
+        // A single-line validator can return before replace_text clears the mark.
+        self.ime_marked_range = None;
         self.ime_original_text = None;
         self.install_tokens(content);
         self.undo_manager.set_ignoring(false);
@@ -4301,6 +4313,16 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // HERDR: GPUI also sends blur on window deactivation. If this field
+        // still owns focus, AppKit's late insertText: needs the marked range.
+        let keep_composition = cfg!(target_os = "macos")
+            && !window.is_window_active()
+            && self.focus_handle.is_focused(window);
+        if !keep_composition && self.ime_marked_range.take().is_some() {
+            // Publish the preedit already in the buffer before reporting blur.
+            self.undo_manager.commit_transaction();
+            self.emit_change(cx);
+        }
         self.cancel_mouse_gesture(cx);
         self.revealed_viewport = None;
         if M::is_context_menu_open(self, cx) {
@@ -10238,6 +10260,47 @@ mod tests {
         let mut text = "999".to_string();
         replay_input_edits(&mut text, &events[0]);
         assert_eq!(text, "9,999");
+    }
+
+    #[gpui::test]
+    fn textarea_blur_commits_preedit_once_and_set_value_stays_silent(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&input, move |_, event: &InputEvent, _| match event {
+                InputEvent::Change => seen.borrow_mut().push("change"),
+                InputEvent::Blur => seen.borrow_mut().push("blur"),
+                _ => {}
+            })
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+                s.replace_and_mark_text_in_range(None, "한", None, window, cx);
+                assert!(s.ime_marked_range.is_some());
+                s.on_blur(window, cx);
+                assert!(s.ime_marked_range.is_none());
+                assert_eq!(s.value(), "한");
+                assert_eq!(s.undo_manager.undo_count(), 1);
+                s.unmark_text(window, cx);
+            });
+        });
+        assert_eq!(&*events.borrow(), &["change", "blur"]);
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "글", None, window, cx);
+                s.set_value("", window, cx);
+                assert!(s.ime_marked_range.is_none());
+                assert!(s.ime_original_text.is_none());
+                assert_eq!(s.value(), "");
+                assert_eq!(s.undo_manager.undo_count(), 0);
+                s.on_blur(window, cx);
+            });
+        });
+        assert_eq!(&*events.borrow(), &["change", "blur", "blur"]);
     }
 
     /// An IME composition (marking then commit) undoes as a single unit.

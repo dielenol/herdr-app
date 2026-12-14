@@ -3961,8 +3961,18 @@ impl Window {
             .find_map(|h| h.take())
         {
             let accepts_text_input = input_handler.accepts_text_input(self, cx);
+            let focused = self.focus.filter(|_| accepts_text_input);
+            // HERDR: AppKit shares one input context between fields. End the old
+            // session before installing the new handler, even without a blur frame.
+            #[cfg(target_os = "macos")]
+            if self.focused_text_input.is_some()
+                && focused.is_some()
+                && self.focused_text_input != focused
+            {
+                self.discard_marked_text();
+            }
             self.platform_window.set_input_handler(input_handler);
-            self.focus.filter(|_| accepts_text_input)
+            focused
         } else {
             None
         };
@@ -6102,6 +6112,27 @@ impl Window {
             self.next_frame.input_handlers.push(Some(
                 PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
             ));
+        }
+    }
+
+    // HERDR: Only AppKit needs a field-level reset. Keep window-level focus
+    // notifications unchanged for other backends, including headless windows.
+    #[cfg(target_os = "macos")]
+    fn discard_marked_text(&self) {
+        if self.platform_window.display_handle().is_ok_and(|handle| {
+            matches!(handle.as_raw(), raw_window_handle::RawDisplayHandle::AppKit(_))
+        }) {
+            self.platform_window
+                .text_input_state_changed(TextInputStateChange::FocusLost);
+        }
+    }
+
+    /// HERDR: Discard an active AppKit composition when replacing this field's
+    /// contents. A background field must never cancel the current owner's input.
+    #[cfg(target_os = "macos")]
+    pub fn discard_marked_text_for(&self, focus_handle: &FocusHandle) {
+        if self.focused_text_input == Some(focus_handle.id) && focus_handle.is_focused(self) {
+            self.discard_marked_text();
         }
     }
 
