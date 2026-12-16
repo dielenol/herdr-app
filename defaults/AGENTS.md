@@ -488,6 +488,10 @@ layout's look and a block can differ:
   are upgraded to readable terminal colors; edited theme files are kept.
   A theme named like a layout (`themes/win98.json`) is
   that layout's own: Settings offers it only there.
+- `terminal_scrollback_lines` sets the scrollback limit per terminal, including
+  attached tabs. The default is 10,000 lines. Values are clamped to 500–100,000.
+  Ghostty also limits history to 1,000 bytes per line of the configured limit
+  (1–100 MB), pruning whole pages. Reducing the limit can discard older output.
 - `terminal_line_height`: row height multiplier (default 1, clamped to 0.8..2).
   Text stays centred; joining characters, cursors and images follow the rows.
 - `terminal_cell_width`: column width multiplier (default 1, clamped to 0.8..2),
@@ -967,6 +971,8 @@ What's about the user, never a look:
   Open / Remove worktree still use Git's checkout list. No mod clones needed.
   The app does not read the TUI's config.toml; set its `[worktrees] directory`
   to the same place if both should create checkouts together.
+- `terminal_scrollback_lines` (default 10,000, range 500–100,000) applies
+  where the layout leaves it unset. Adjust it in Settings → Look.
 - `terminal_line_height` (default 1, 0.8..2), `terminal_cell_width`
   (default 1, 0.8..2) and `terminal_scroll_speed` (default 1, 0.1..5):
   terminal row height, column width and wheel/trackpad speed, used where the
@@ -1496,8 +1502,9 @@ All of it is in `herdr.d.ts`. In short:
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
   clears it.
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
-- This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
-  sees it; setting re-renders all), `nextCommand()` (key commands for this
+- This copy: `props()`, `shared(key)` / `setShared(key, value)` (a change
+  re-renders copies that read that key, even in init or callbacks),
+  `nextCommand()` (key commands for this
   mod: `cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); …; cx.notify(); } })`).
 
 Mods are trusted code: commands and network access (including `fetch`) are unrestricted.

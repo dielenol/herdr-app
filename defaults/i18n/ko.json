@@ -384,6 +384,8 @@
     "Terminal line height": "터미널 줄 높이",
     "Terminal cell width": "터미널 셀 너비",
     "Terminal scroll speed": "터미널 스크롤 속도",
+    "Terminal scrollback lines": "터미널 스크롤백 줄 수",
+    "Lowering this limit can discard older lines.": "줄 수를 줄이면 이전 출력이 일부 삭제될 수 있습니다.",
     "Agents stop when you disconnect. Click for the fix.": "연결이 끊기면 에이전트가 멈춥니다. 클릭해 해결 방법을 확인하세요.",
     "needs a login: run": "로그인 필요: 실행",
     "Could not check installed agents": "설치된 에이전트를 확인하지 못했습니다",
@@ -793,6 +795,7 @@
     "Priority": "우선순위"
   },
   "patterns": {
+    "This layout uses {} lines. Your setting applies to layouts without a limit of their own.": "이 레이아웃은 {}줄로 고정됩니다.\n줄 수를 정하지 않은 레이아웃은 개인 설정을 따릅니다.",
     "Focus pane {}": "패널 포커스 ({})",
     "Swap pane {}": "패널 위치 바꾸기 ({})",
     "Theme: {}": "테마: {}",

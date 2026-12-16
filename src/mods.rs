@@ -554,6 +554,7 @@ pub enum Request {
     /// The app icon's badge (the Dock on macOS); `None` clears it.
     SetBadge(Option<String>),
     Refresh,
+    RefreshShared,
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
@@ -596,10 +597,11 @@ pub fn shared(key: &str) -> Option<Value> {
     with_shared(|s| s.values.get(key).cloned())
 }
 
-/// Sets a value every mod can read (persisted in shared.json); mods re-render.
+/// A change re-renders only copies that have read this key, including a missing one.
 pub fn set_shared(key: String, value: Value) {
-    if with_shared(|s| s.set(key, value)) {
-        request(Request::Refresh);
+    if with_shared(|s| s.set(&key, value)) {
+        SHARED_REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
+        request(Request::RefreshShared);
     }
 }
 
@@ -616,11 +618,13 @@ pub fn finish_shared() {
     });
 }
 
+type SharedWriter = (std::sync::mpsc::Sender<(String, Value)>, std::thread::JoinHandle<()>);
+
 struct SharedStore {
     values: serde_json::Map<String, Value>,
     path: PathBuf,
     writable: bool,
-    writer: Option<(std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>)>,
+    writer: Option<SharedWriter>,
 }
 
 impl SharedStore {
@@ -652,17 +656,18 @@ impl SharedStore {
         Self { values, path, writable, writer: None }
     }
 
-    fn set(&mut self, key: String, value: Value) -> bool {
-        if self.values.get(&key) == Some(&value) {
+    fn set(&mut self, key: &str, value: Value) -> bool {
+        if self.values.get(key) == Some(&value) {
             return false;
         }
-        self.values.insert(key, value);
         if self.writable {
-            let (writer, _) = self.writer.get_or_insert_with(|| shared_writer(self.path.clone()));
-            if let Err(error) = writer.send(serde_json::to_string(&self.values).expect("shared values encode as JSON")) {
+            // Seed once from the validated file, then send just the changed value.
+            let (writer, _) = self.writer.get_or_insert_with(|| shared_writer(self.path.clone(), self.values.clone()));
+            if let Err(error) = writer.send((key.to_owned(), value.clone())) {
                 tracing::warn!("shared writer stopped: {error}");
             }
         }
+        self.values.insert(key.to_owned(), value);
         true
     }
 
@@ -676,14 +681,15 @@ impl SharedStore {
     }
 }
 
-fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>) {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+fn shared_writer(path: PathBuf, mut values: serde_json::Map<String, Value>) -> SharedWriter {
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Value)>();
     let worker = std::thread::spawn(move || {
-        while let Ok(mut text) = rx.recv() {
-            // A burst needs only its newest snapshot. Never let an older write land last.
-            for newer in rx.try_iter() {
-                text = newer;
+        while let Ok(change) = rx.recv() {
+            // A burst needs only one encoding. Keep every key's last value in send order.
+            for (key, value) in std::iter::once(change).chain(rx.try_iter()) {
+                values.insert(key, value);
             }
+            let text = serde_json::to_string(&values).expect("shared values encode as JSON");
             if let Err(error) = crate::persist::write_atomic(&path, text) {
                 tracing::warn!("cannot write {}: {error}", path.display());
             }
@@ -716,6 +722,7 @@ thread_local! {
     static SHOWN_COPIES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static LIVE_READS: RefCell<HashMap<u64, Weak<RefCell<LiveReads>>>> = RefCell::new(HashMap::new());
     static REVISIONS: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
+    static SHARED_REVISIONS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     static COPY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -889,22 +896,37 @@ pub fn publish_focused(mut v: Value) -> bool {
 }
 
 #[derive(Default)]
-struct LiveReads(HashMap<&'static str, u64>);
+struct LiveReads {
+    snapshot: HashMap<&'static str, u64>,
+    shared: HashMap<String, u64>,
+}
 
 impl LiveReads {
     fn record(&mut self, key: &'static str, revisions: &HashMap<&'static str, u64>) {
-        self.0.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
+        self.snapshot.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
+    }
+
+    fn record_shared(&mut self, key: &str) {
+        // A callback reading again before dispatch must not consume a pending redraw.
+        if !self.shared.contains_key(key) {
+            let revision = SHARED_REVISIONS.with_borrow(|r| r.get(key).copied().unwrap_or(0));
+            self.shared.insert(key.to_owned(), revision);
+        }
     }
 
     fn changed(&mut self, revisions: &HashMap<&'static str, u64>) -> bool {
-        let mut changed = false;
-        for (key, seen) in &mut self.0 {
-            let revision = revisions.get(key).copied().unwrap_or(0);
-            changed |= *seen != revision;
-            *seen = revision;
-        }
-        changed
+        revisions_changed(&mut self.snapshot, revisions)
     }
+}
+
+fn revisions_changed<K: Eq + std::hash::Hash>(reads: &mut HashMap<K, u64>, revisions: &HashMap<K, u64>) -> bool {
+    let mut changed = false;
+    for (key, seen) in reads {
+        let revision = revisions.get(key).copied().unwrap_or(0);
+        changed |= *seen != revision;
+        *seen = revision;
+    }
+    changed
 }
 
 fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
@@ -976,12 +998,16 @@ fn reader(reads: Rc<RefCell<LiveReads>>, key: &'static str, f: fn(&Snapshot) -> 
 }
 
 /// Reads in callbacks and child views count too: keep their dependencies until the copy unloads.
+fn live_reads(copy: u64) -> Option<Rc<RefCell<LiveReads>>> {
+    LIVE_READS.with_borrow(|copies| copies.get(&copy).and_then(Weak::upgrade))
+}
+
 pub fn snapshot_changed(copy: u64) -> bool {
-    LIVE_READS.with_borrow(|copies| {
-        copies.get(&copy).and_then(Weak::upgrade).is_some_and(|reads| {
-            REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r))
-        })
-    })
+    live_reads(copy).is_some_and(|reads| REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r)))
+}
+
+pub fn shared_changed(copy: u64) -> bool {
+    live_reads(copy).is_some_and(|reads| SHARED_REVISIONS.with_borrow(|r| revisions_changed(&mut reads.borrow_mut().shared, r)))
 }
 
 /// Delivers `command` to every shown copy of `mod`. Returns whether any listens.
@@ -1604,9 +1630,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(&reads, "floats", |s| s.floats.get(id).unwrap_or(&Value::Null))))
         })
         .function("props", move |_| Ok(to_host(&props)))
-        .function("shared", |a| {
-            let k = a.string(0)?;
-            Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
+        .function("shared", {
+            let reads = reads.clone();
+            move |a| {
+                let k = a.string(0)?;
+                reads.borrow_mut().record_shared(k);
+                Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
+            }
         })
         .function("setShared", |a| {
             set_shared(a.string(0)?.to_owned(), from_host(a.value(1)?));
@@ -2300,6 +2330,7 @@ mod tests {
         let dir = root.join(format!("herdr-shared-stress-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("shared.json");
+        std::fs::write(&path, r#"{"untouched":{"existing":true}}"#).unwrap();
         let reading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let reader = {
             let path = path.clone();
@@ -2324,6 +2355,12 @@ mod tests {
                 set_shared("revision".into(), json!(i));
             }
             set_shared("final".into(), json!(true));
+            finish_shared();
+            let flushed: Value = serde_json::from_slice(&std::fs::read(with_shared(|s| s.path.clone())).unwrap()).unwrap();
+            assert_eq!(flushed["revision"], 1999);
+            assert_eq!(flushed["final"], true);
+            assert_eq!(flushed["untouched"]["existing"], true);
+            set_shared("after-restart".into(), json!(42));
             finish_shared();
             with_shared(|s| s.values.clone())
         }).join().unwrap();

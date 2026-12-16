@@ -1396,6 +1396,19 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn scrollback_shows_an_explicit_layout_limit_even_when_it_matches_the_default(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, json!({"section":"look"}), updates("current", "current"));
+    let mut layout: Node = serde_json::from_value(values.remove("layout").unwrap()).unwrap();
+    layout.look.terminal_scrollback_lines = Some(10000);
+    values.insert("layout".into(), serde_json::to_value(&layout).unwrap());
+    let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+    assert!(tree.contains("This layout uses 10000 lines."));
+    assert!(!tree.contains("Lowering this limit"));
+}
+
+#[gpui::test]
 fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
@@ -1403,7 +1416,12 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
     for section in ["look", "alerts", "privacy", "updates"] {
         let mut p = props();
         p["section"] = json!(section);
-        describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+        let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+        if section == "look" {
+            for label in ["Terminal scrollback lines", "10000", "st-terminal_scrollback_lines-minus", "st-terminal_scrollback_lines-plus"] {
+                assert!(tree.contains(label), "missing {label}");
+            }
+        }
     }
     for app in ["source", "current", "ready"] {
         for core in ["current", "ready", "error", "managed", "updating"] {
@@ -1534,6 +1552,165 @@ fn update_dots_stay_quiet_during_an_automatic_download(cx: &mut TestAppContext) 
     }
 }
 
+fn animation_image(delays: &[u32]) -> std::sync::Arc<gpui::RenderImage> {
+    use image::{Frame, ImageBuffer, Rgba};
+    use smallvec::SmallVec;
+
+    let frames: SmallVec<[Frame; 1]> = delays.iter().map(|&ms| Frame::from_parts(
+        ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])),
+        0,
+        0,
+        image::Delay::from_numer_denom_ms(ms, 1),
+    )).collect();
+    std::sync::Arc::new(gpui::RenderImage::new(frames))
+}
+
+#[gpui::test]
+fn animation_wakes_survive_slow_layout_and_register_one_timer_per_frame(cx: &mut TestAppContext) {
+    use gpui::{Context, ImageSource, Img, InteractiveElement as _, IntoElement, ParentElement as _, Render, VisualTestContext, Window, div, img};
+    use std::sync::Arc;
+
+    struct Images(Vec<ImageSource>);
+    impl Render for Images {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children(self.0.iter().cloned().enumerate().map(|(i, image)| img(image).id(i)))
+        }
+    }
+    let (root, cx) = cx.add_window_view(|_, _| Images(vec![]));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let notifications = Rc::new(Cell::new(0));
+    let _observed = cx.update(|_, cx| {
+        let count = notifications.clone();
+        cx.observe(&root, move |_, _| count.set(count.get() + 1))
+    });
+    let show = |sources, cx: &mut VisualTestContext| {
+        root.update(cx, |images, cx| {
+            images.0 = sources;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let fast = animation_image(&[16, 16]);
+    let slow = animation_image(&[1000, 1000]);
+    let first = Cell::new(true);
+    let dispatcher = cx.dispatcher.clone();
+    let delayed = ImageSource::Custom(Arc::new(move |_, cx| {
+        if first.replace(false) {
+            // Cross 16ms in this layout without running the foreground queue
+            // reentrantly (advance_clock would run it while the app is borrowed).
+            let executor = cx.background_executor();
+            let start = executor.now();
+            let _marker = executor.timer(Duration::from_millis(17));
+            assert!(dispatcher.advance_clock_to_next_timer());
+            assert_eq!(executor.now() - start, Duration::from_millis(17));
+        }
+        Some(Ok(slow.clone()))
+    }));
+    let timers = Img::animation_timer_count();
+    show(vec![fast.clone().into(), delayed], cx);
+    assert_eq!(notifications.get(), 2, "the explicit draw and the overdue 16ms wake");
+    assert_eq!(Img::animation_timer_count(), timers + 1, "only the following frame needs a timer");
+    assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(&fast, 1)));
+
+    show(vec![], cx);
+    let removed = notifications.get();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(notifications.get(), removed, "removing the images cancels the pending wake");
+
+    let timers = Img::animation_timer_count();
+    show(vec![animation_image(&[60_000, 60_000]).into(), fast.into()], cx);
+    for frame in 1..=8 {
+        assert_eq!(notifications.get(), removed + frame);
+        assert_eq!(Img::animation_timer_count(), timers + frame, "frame {frame}: no discarded 60s timer");
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn animations_wait_for_the_earliest_image_and_stop_when_paused(cx: &mut TestAppContext) {
+    use gpui::{Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderImage, VisualTestContext, Window, div, img};
+    use std::sync::Arc;
+
+    struct Images {
+        slow: Arc<RenderImage>,
+        fast: Arc<RenderImage>,
+        draws: usize,
+    }
+    impl Render for Images {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.draws += 1;
+            div()
+                .child(img(self.slow.clone()).id("slow"))
+                .child(img(self.fast.clone()).id("fast"))
+        }
+    }
+    let (root, cx) = cx.add_window_view(|_, _| Images {
+        slow: animation_image(&[50, 50]),
+        fast: animation_image(&[0, 75]), // zero delays use the 16ms guard
+        draws: 0,
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draws = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            root.read(cx).draws
+        })
+    };
+    let start = draws(cx);
+    cx.executor().advance_clock(Duration::from_millis(15));
+    assert_eq!(draws(cx), start);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    assert_eq!(draws(cx), start + 1);
+    // Now the other image wins at 50ms. The first one's new delay ends at 91ms.
+    cx.executor().advance_clock(Duration::from_millis(33));
+    assert_eq!(draws(cx), start + 1);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    assert_eq!(draws(cx), start + 2);
+    cx.executor().advance_clock(Duration::from_millis(40));
+    assert_eq!(draws(cx), start + 2);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    assert_eq!(draws(cx), start + 3);
+
+    let notifications = Rc::new(Cell::new(0));
+    let _observed = cx.update(|_, cx| {
+        let count = notifications.clone();
+        cx.observe(&root, move |_, _| count.set(count.get() + 1))
+    });
+    let stays_idle = |cx: &mut VisualTestContext| {
+        let paused = draws(cx);
+        let before = notifications.get();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), before);
+        assert_eq!(draws(cx), paused);
+    };
+    cx.deactivate_window();
+    stays_idle(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let resumed = draws(cx);
+    cx.executor().advance_clock(Duration::from_millis(16));
+    assert_eq!(draws(cx), resumed + 1);
+    assert_eq!(notifications.get(), 1);
+
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.run_until_parked();
+    stays_idle(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.run_until_parked();
+    root.update(cx, |images, cx| {
+        images.fast = animation_image(&[0]);
+        images.slow = animation_image(&[0]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    stays_idle(cx);
+}
+
 #[gpui::test]
 fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContext) {
     use gpui::{Styled as _, http_client::{AsyncBody, FakeHttpClient, Response}};
@@ -1575,7 +1752,7 @@ fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContex
                 self.0.clone().cached(gpui::StyleRefinement::default().size_full())
             }
         }
-        // Load while inactive, then tick frames explicitly so the executor can park.
+        // Load while inactive, then advance the same clock used by image timers.
         context.deactivate_window();
         let root = context.update(|window, cx| window.replace_root(cx, |_, _| AnimationRoot(view.clone())));
         context.run_until_parked();
@@ -1595,24 +1772,22 @@ fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContex
         });
         context.run_until_parked();
         context.update(|window, cx| { window.replace_root(cx, |_, _| AnimationRoot(view.clone())); });
-        let draw = |context: &mut gpui::VisualTestContext| {
-            context.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-        };
-        draw(context);
+        context.run_until_parked();
         assert!(context.update(|window, _| window.is_window_active()));
         assert_eq!(data.frame_count(), 2);
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 0)));
         assert!(!context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)));
-        // GPUI's image clock is wall time, not the test executor's clock.
-        std::thread::sleep(Duration::from_millis(25));
-        draw(context);
+        for _ in 0..3 {
+            context.executor().advance_clock(Duration::from_millis(6));
+            assert_eq!(context.update(|window, cx| window.simulate_next_frame(cx)), 0);
+            assert!(!context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)));
+        }
+        context.executor().advance_clock(Duration::from_millis(2));
+        context.run_until_parked();
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)), "the next animation frame must paint (explicit id: {explicit})");
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 0)));
-        std::thread::sleep(Duration::from_millis(25));
-        draw(context);
+        context.executor().advance_clock(Duration::from_millis(20));
+        context.run_until_parked();
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 0)));
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)));
         context.update(|window, cx| { window.replace_root(cx, |_, _| Empty); });

@@ -344,6 +344,26 @@ struct Term {
     _sub: Subscription,
 }
 
+/// An idle tick keeps the last listing valid. A lost stream or an incomplete
+/// snapshot invalidates it until the next subscribe or missed snapshot.
+enum TerminalListing {
+    Incomplete,
+    Unchanged,
+    Updated(Value),
+}
+
+impl TerminalListing {
+    fn from_events(watching: bool, lines: &crate::hc::EventLines, changed: bool, hello: &Value, machines: &Value) -> Self {
+        if !watching || !lines.has_valid_terminals() {
+            Self::Incomplete
+        } else if changed {
+            Self::Updated(lines.live_for(hello, machines))
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
 enum TerminalChange {
     Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis },
     Park,
@@ -517,7 +537,12 @@ pub struct AppWindow {
     watched: Watched,
     /// Core's terminal records by address.
     live: HashMap<String, Value>,
+    /// Suppress startup alerts only until the first complete listing.
     listed_once: bool,
+    /// Only the current connection's complete listing can prove absence.
+    listing_authoritative: bool,
+    /// The last machine.list attempt succeeded on this connection.
+    remote_status_ok: bool,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
     /// When each terminal's repo and branch were last read, and what it was doing.
@@ -643,6 +668,8 @@ impl AppWindow {
             watched: Watched::default(),
             live: HashMap::new(),
             listed_once: false,
+            listing_authoritative: false,
+            remote_status_ok: false,
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
@@ -786,9 +813,8 @@ impl AppWindow {
             // The terminals come from the core's events (a snapshot, then each
             // change), not from listing them all every tick; machines, which
             // send no events, are asked now and then.
-            let mut subscription = None;
+            let mut subscription = crate::hc::EventSubscription::default();
             let mut subscribed_generation = u64::MAX;
-            let mut event_lines = crate::hc::EventLines::default();
             let mut known_machines = Value::Null;
             let (mut tick, mut relist) = (0u64, false);
             loop {
@@ -796,21 +822,17 @@ impl AppWindow {
                     (this.core.clone(), this.core_generation)
                 }) else { break };
                 if generation != subscribed_generation {
-                    drop(subscription.take());
-                    event_lines = crate::hc::EventLines::default();
                     subscribed_generation = generation;
                     let local_core = core.clone();
                     let (sub, result) = cx.background_executor().spawn(async move {
-                        let sub = local_core.subscribe().ok();
+                        let mut sub = crate::hc::EventSubscription::default();
+                        sub.poll(&local_core, Instant::now);
                         let result = crate::mirror_sync::round(&local_core, crate::mirror_sync::Work {
                             machine: String::new(), version: 0, write: None,
                         });
                         (sub, result)
                     }).await;
-                    subscription = sub.map(|(channel, events, snapshot)| {
-                        event_lines = crate::hc::EventLines::new(&snapshot);
-                        (channel, events)
-                    });
+                    subscription = sub;
                     (tick, relist) = (0, true);
                     if this.update_in(cx, |this, window, cx| {
                         if generation != this.core_generation { return; }
@@ -822,39 +844,22 @@ impl AppWindow {
                 let ask_machines = tick.is_multiple_of(5);
                 tick += 1;
                 let relisting = std::mem::take(&mut relist);
-                let (sub, machines, refresh, listed, lines, machine_names) = cx.background_executor().spawn(async move {
+                let (sub, machines, refresh, listed, machine_names) = cx.background_executor().spawn(async move {
                     // The local stream forwards remote doc events too.
-                    let mut sub = subscription;
-                    let (mut refresh, mut terminals) = (false, relisting);
-                    if sub.is_none() && let Ok((channel, events, snapshot)) = core.subscribe() {
-                        event_lines = crate::hc::EventLines::new(&snapshot);
-                        sub = Some((channel, events));
-                        (refresh, terminals) = (true, true);
-                    }
-                    let mut closed = false;
-                    if let Some((channel, events)) = &sub {
-                        while let Ok(event) = events.try_recv() {
-                            if let crate::hc::Stream::Data(bytes) = event {
-                                let pushed = event_lines.push(&bytes);
-                                refresh |= pushed.docs;
-                                terminals |= pushed.terminals;
-                                core.credit(*channel, bytes.len());
-                            } else { (refresh, closed) = (true, true); }
-                        }
-                    }
-                    // A stream that ended is subscribed to again, with a fresh snapshot.
-                    if closed { sub = None; }
-                    let machines = if ask_machines || terminals { core.call("machine.list", json!({})).ok() } else { None };
-                    let machines_changed = machines.as_ref().is_some_and(|m| m != &known_machines);
-                    if let Some(m) = &machines { known_machines = m.clone(); }
-                    let listed = (terminals || machines_changed).then(|| event_lines.live_for(&core.hello, &known_machines));
-                    (sub, machines, refresh, listed, event_lines, known_machines)
+                    let pushed = subscription.poll(&core, Instant::now);
+                    let terminals = relisting || pushed.terminals;
+                    let machines = (ask_machines || terminals).then(|| core.call("machine.list", json!({})));
+                    let machines_changed = if let Some(Ok(m)) = &machines && m != &known_machines {
+                        known_machines = m.clone();
+                        true
+                    } else { false };
+                    let listed = TerminalListing::from_events(subscription.watching(), &subscription.lines, terminals || machines_changed, &core.hello, &known_machines);
+                    (subscription, machines, pushed.docs, listed, known_machines)
                 }).await;
-                let watching = sub.is_some();
+                let watching = sub.watching();
                 subscription = sub;
-                event_lines = lines;
                 known_machines = machine_names;
-                let (seen, resynced) = event_lines.take_seen();
+                let (seen, resynced) = subscription.lines.take_seen();
                 if this.update_in(cx, |this, window, cx| {
                     if generation != this.core_generation { return; }
                     // Our seen writes the core has applied (or, after a fresh
@@ -866,12 +871,7 @@ impl AppWindow {
                     }
                     this.documents_watching = watching;
                     if watching { this.documents.entry(String::new()).or_default().connection(true, None, None); }
-                    let changed = this.documents_updated(machines, vec![], window, cx);
-                    match listed {
-                        Some(v) => this.terminals_listed(v, window, cx),
-                        None => this.tend_terminals(false, window, cx),
-                    }
-                    if changed { this.sync(window, cx); }
+                    this.apply_listings(listed, machines, window, cx);
                     this.fit_hidden_tabs(window, cx);
                     this.flush_documents(refresh, window, cx);
                 }).is_err() { break; }
@@ -993,6 +993,8 @@ impl AppWindow {
         tracing::info!("reconnected to the core");
         self.core_generation += 1;
         self.documents_watching = false;
+        self.listing_authoritative = false;
+        self.remote_status_ok = false;
         for (machine, slot) in &mut self.documents {
             slot.available = false;
             slot.connected = machine.is_empty();
@@ -1088,6 +1090,7 @@ impl AppWindow {
         }
         #[cfg(target_os = "macos")]
         let language_changed = s.language != settings::get().language;
+        let scrollback = (s.terminal_scrollback_lines != settings::get().terminal_scrollback_lines).then_some(s.terminal_scrollback_lines);
         if settings::set(s) {
             #[cfg(target_os = "macos")]
             if language_changed {
@@ -1095,6 +1098,9 @@ impl AppWindow {
             }
             for term in self.terms.values() {
                 term.view.read(cx).refresh_theme();
+                if let Some(lines) = scrollback {
+                    term.view.update(cx, |view, cx| view.set_scrollback_lines(lines, cx));
+                }
             }
             self.sync_terminal_padding(cx);
             mods::apply_theme(cx);
@@ -2520,7 +2526,26 @@ impl AppWindow {
         });
     }
 
+    fn apply_listings(&mut self, listed: TerminalListing, machines: Option<anyhow::Result<Value>>, window: &mut Window, cx: &mut Context<Self>) {
+        // A skipped poll leaves the previous result in force, including an error.
+        let machines = machines.and_then(|result| {
+            self.remote_status_ok = result.is_ok();
+            result.ok()
+        });
+        let changed = self.documents_updated(machines, vec![], window, cx);
+        match listed {
+            TerminalListing::Incomplete => {
+                self.listing_authoritative = false;
+                self.tend_terminals(false, window, cx);
+            }
+            TerminalListing::Unchanged => self.tend_terminals(false, window, cx),
+            TerminalListing::Updated(v) => self.terminals_listed(v, window, cx),
+        }
+        if changed { self.sync(window, cx); }
+    }
+
     fn terminals_listed(&mut self, v: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.listing_authoritative = true;
         let mut list = v.get("terminals").cloned().unwrap_or(Value::Array(vec![]));
         let mut live = HashMap::new();
         for t in list.as_array_mut().into_iter().flatten() {
@@ -2588,12 +2613,61 @@ impl AppWindow {
             }
             self.tell_term(&t.view, &t.address, cx);
         }
-        self.listed_once = true;
+        self.listed_once |= listed;
+        if self.listing_authoritative && self.documents_watching && !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            changed |= self.prune_stale_terminals();
+        }
         if changed {
             self.sync(window, cx);
         } else if listed {
             self.publish(cx);
         }
+    }
+
+    /// Only a live listing and an available document together establish that
+    /// an address is gone. Include hidden tabs and floating terminal blocks.
+    fn prune_stale_terminals(&mut self) -> bool {
+        // A tab closed directly never visits just_born. Launch failures need
+        // the timestamp longer than a listing in flight needs its grace.
+        self.born.borrow_mut().retain(|_, t| t.elapsed() < Duration::from_secs(30));
+        let born = self.born.borrow();
+        let referenced = std::cell::OnceCell::new();
+        let keep = |addr: &str| {
+            let machine = addr.split_once('/').map_or("", |(m, _)| m);
+            self.live.contains_key(addr)
+                || (!machine.is_empty() && !self.remote_status_ok)
+                || !self.documents.get(machine).is_some_and(|s| s.document.is_some() && s.available)
+                || born.get(addr).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                || self.changing_terminals.contains(addr)
+                || self.closing_terminals.contains_key(addr)
+                || referenced.get_or_init(|| {
+                    // Avoid another walk on ordinary ticks where all keys are live.
+                    let mut addresses = HashSet::new();
+                    let tabs = self.model.spaces.iter().flat_map(|s| &s.tabs).map(|t| &t.root);
+                    let overlays = self.overlays.iter().filter_map(|o| o.layout.as_ref());
+                    for node in tabs.chain([&self.chrome]).chain(overlays).flat_map(Node::walk) {
+                        addresses.extend(node.terminal());
+                        for float in &node.floating {
+                            if let Content::Terminal { terminal } = &float.content {
+                                addresses.insert(terminal.as_str());
+                            }
+                        }
+                    }
+                    addresses.extend(self.swapped.values().map(String::as_str));
+                    addresses.extend(self.terms.values().map(|term| term.address.as_str()));
+                    addresses
+                }).contains(addr)
+        };
+        let before = self.model.agents.len() + self.cwds.len() + self.model.folder_info.len();
+        self.model.agents.retain(|a, _| keep(a));
+        self.cwds.retain(|a, _| keep(a));
+        self.model.folder_info.retain(|a, _| keep(a));
+        let changed = before != self.model.agents.len() + self.cwds.len() + self.model.folder_info.len();
+        if changed && let Some(saved) = &mut self.initial_view {
+            // Don't revive old attention if a previously loaded machine disappears.
+            saved.retain_attention(keep);
+        }
+        changed
     }
 
     /// Tells the person an agent needs them or finished: Herdr's sounds, and a
@@ -4491,6 +4565,7 @@ impl AppWindow {
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
             Request::Refresh => self.refresh_mods(cx),
+            Request::RefreshShared => self.refresh_mods_matching(mods::shared_changed, None, cx),
             Request::Control { cmd, reply } => {
                 let _ = reply.send(self.control(cmd, window, cx));
             }
@@ -8050,6 +8125,354 @@ export default class TestSettings extends Settings {
     }
 
     #[test]
+    fn terminal_cleanup_waits_for_resync_and_remote_status() {
+        in_own_process("terminal_listing_recovery");
+    }
+
+    #[gpui::test]
+    fn terminal_listing_recovery(cx: &mut gpui::TestAppContext) {
+        use crate::hc::EventLines;
+        use serde_json::{Value, json};
+        if !running_alone("terminal_listing_recovery") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"root", "type":"row", "children":[]}));
+        view.update_in(cx, |this, window, cx| {
+            for machine in ["", "online"] {
+                let slot = this.documents.entry(machine.into()).or_default();
+                slot.document = Some(Default::default());
+                slot.connected = true;
+                slot.available = true;
+            }
+            this.documents_watching = true;
+            let machines = json!({"machines":[{"name":"online", "state":"connected"}]});
+            let mut apply = |this: &mut super::AppWindow, lines: &EventLines, changed, poll| {
+                let listed = super::TerminalListing::from_events(this.documents_watching, lines, changed, &Value::Null, &machines);
+                this.apply_listings(listed, poll, window, cx);
+            };
+            let seed = |this: &mut super::AppWindow, addr: &str| {
+                this.model.agents.insert(addr.into(), crate::model::Agent { word: Some("done".into()), seen: true, ..Default::default() });
+                this.cwds.insert(addr.into(), "/work".into());
+                this.model.folder_info.insert(addr.into(), Default::default());
+                this.initial_view = Some(crate::mirror::View::capture(&this.model));
+                this.save_view();
+            };
+            let check = |this: &super::AppWindow, addr: &str, keep: bool| {
+                let saved: Value = serde_json::from_slice(&std::fs::read(super::file("view.json")).unwrap()).unwrap();
+                let initial = serde_json::to_value(&this.initial_view).unwrap();
+                let expected = if keep { json!({"word":"done", "seen":true}) } else { Value::Null };
+                assert_eq!(saved["attention"][addr], expected, "disk {addr}");
+                assert_eq!(initial["attention"][addr], expected, "initial {addr}");
+                assert_eq!(this.model.agents.contains_key(addr), keep, "agents {addr}");
+                assert_eq!(this.cwds.contains_key(addr), keep, "cwd {addr}");
+                assert_eq!(this.model.folder_info.contains_key(addr), keep, "folder {addr}");
+            };
+            let empty = json!({"terminals":[]});
+            let missed = |params: &Value| format!("{}\n", json!({"method":"missed", "params":params}));
+            assert!(!this.listed_once && !this.listing_authoritative);
+            for malformed in [json!({}), json!({"terminals":null}), json!({"terminals":{}})] {
+                seed(this, "ended");
+                let was_listed = this.listed_once;
+                let mut lines = EventLines::new(&malformed);
+                apply(this, &lines, true, Some(Ok(machines.clone())));
+                assert_eq!(this.listed_once, was_listed);
+                assert!(!this.listing_authoritative);
+                check(this, "ended", true);
+                // A single incremental event can't repair an incomplete snapshot.
+                let event = lines.push(b"{\"method\":\"event\",\"params\":{\"type\":\"created\",\"terminal\":\"new\",\"data\":{\"address\":\"new\",\"state\":\"live\"}}}\n");
+                assert!(event.terminals);
+                apply(this, &lines, event.terminals, None);
+                assert_eq!(this.listed_once, was_listed);
+                assert!(!this.listing_authoritative);
+                check(this, "ended", true);
+                let recovered = lines.push(missed(&empty).as_bytes());
+                apply(this, &lines, recovered.terminals, None);
+                assert!(this.listed_once && this.listing_authoritative);
+                check(this, "ended", false);
+
+                let mut lines = EventLines::new(&json!({"terminals":[{"address":"known", "state":"live"}]}));
+                apply(this, &lines, true, None);
+                seed(this, "ended");
+                let bad = lines.push(missed(&malformed).as_bytes());
+                assert!(bad.docs && !lines.has_valid_terminals());
+                assert_eq!(lines.live()["terminals"][0]["address"], "known");
+                apply(this, &lines, bad.terminals, None);
+                assert!(this.listed_once && !this.listing_authoritative && this.live.contains_key("known"));
+                check(this, "ended", true);
+                apply(this, &EventLines::new(&empty), true, None);
+                assert!(this.listed_once && this.listing_authoritative && this.live.is_empty());
+                check(this, "ended", false);
+            }
+
+            let lines = EventLines::new(&empty);
+            seed(this, "local");
+            seed(this, "online/t1");
+            this.documents_watching = false;
+            apply(this, &lines, true, None);
+            assert!(this.listed_once && !this.listing_authoritative);
+            check(this, "local", true);
+            this.documents_watching = true;
+            assert!(this.remote_status_ok && this.documents["online"].available);
+            let failed = this.core.call("machine.list", json!({}));
+            assert!(failed.is_err());
+            apply(this, &lines, true, Some(failed));
+            assert!(this.listed_once && this.listing_authoritative && !this.remote_status_ok);
+            check(this, "local", false);
+            check(this, "online/t1", true);
+            apply(this, &lines, false, None);
+            check(this, "online/t1", true);
+            // An identical machine list is still a successful poll.
+            apply(this, &lines, false, Some(Ok(machines.clone())));
+            assert!(this.remote_status_ok);
+            check(this, "online/t1", false);
+        });
+    }
+
+    #[test]
+    fn terminal_cleanup_expires_directly_closed_tabs_without_missing_panes() {
+        in_own_process("directly_closed_tabs");
+    }
+
+    #[gpui::test]
+    fn directly_closed_tabs(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+        use serde_json::{Value, json};
+        if !running_alone("directly_closed_tabs") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"root", "type":"row", "children":[]}));
+        view.update_in(cx, |this, window, cx| {
+            let saved = || -> Value {
+                serde_json::from_slice::<Value>(&std::fs::read(super::file("view.json")).unwrap()).unwrap()["attention"].take()
+            };
+            let local = this.documents.entry(String::new()).or_default();
+            local.document = Some(Default::default());
+            local.available = true;
+            this.documents_watching = true;
+            this.remote_status_ok = true;
+            this.model.add_space("s", "work", "/work", super::Tab::new("tab", "", "pane", "live"));
+            this.terminals_listed(json!({"terminals":[{"address":"live","status":"working"}]}), window, cx);
+            let close = |this: &mut super::AppWindow, addr: &str, age| {
+                assert!(this.model.add_tab("s", super::Tab::new("closing", "", "new-pane", addr)));
+                this.born.borrow_mut().insert(addr.into(), Instant::now() - Duration::from_secs(age));
+                this.model.agents.insert(addr.into(), Default::default());
+                this.cwds.insert(addr.into(), "/work".into());
+                this.model.folder_info.insert(addr.into(), Default::default());
+                assert_eq!(this.model.remove_tab("closing").0, [addr]);
+            };
+            for i in 0..100 { close(this, &format!("closed-{i}"), 30); }
+            this.model.agents.insert("remote/t1".into(), Default::default());
+            this.initial_view = Some(crate::mirror::View::capture(&this.model));
+            this.model.agents.remove("remote/t1");
+            this.save_view();
+            assert_eq!(saved().as_object().unwrap().len(), 102);
+            assert_eq!(this.model.all_addresses(), ["live"]);
+            this.tend_terminals(false, window, cx);
+            assert!(!this.checking_closed);
+            assert!(this.born.borrow().is_empty());
+            assert_eq!(this.model.agents.len(), 1);
+            assert!(this.cwds.is_empty() && this.model.folder_info.is_empty());
+            let after = saved();
+            assert_eq!(after.as_object().unwrap().len(), 2);
+            assert!(after["live"].is_object() && after["remote/t1"].is_object());
+
+            close(this, "fresh", 1);
+            close(this, "older", 5);
+            this.tend_terminals(false, window, cx);
+            assert_eq!(this.born.borrow().len(), 2, "launch failure metadata lasts 30 seconds");
+            for (addr, keep) in [("fresh", true), ("older", false)] {
+                assert_eq!(this.model.agents.contains_key(addr), keep);
+                assert_eq!(this.cwds.contains_key(addr), keep);
+                assert_eq!(this.model.folder_info.contains_key(addr), keep);
+                assert_eq!(saved()[addr].is_object(), keep);
+            }
+        });
+    }
+
+    #[test]
+    fn terminal_alerts_only_mute_startup_across_incomplete_listings_and_reconnects() {
+        in_own_process("recovered_terminal_alerts");
+    }
+
+    #[gpui::test]
+    fn recovered_terminal_alerts(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("recovered_terminal_alerts") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({"id":"root", "type":"row", "children":[]}));
+        view.update_in(cx, |this, window, cx| {
+            this.person.sounds.enabled = false;
+            this.apply_look(window, cx);
+            this.window_active = false;
+            this.model.add_space("s", "work", "/work", super::Tab::new("tab", "", "pane", "t1"));
+            let listing = |word| super::TerminalListing::Updated(json!({"terminals":[{"address":"t1","status":word,"name":"Agent"}]}));
+            let alerts = |this: &super::AppWindow| this.overlays.iter()
+                .filter(|overlay| overlay.kind == super::OverlayKind::Toast)
+                .map(|overlay| &this.copies[&overlay.slot].inst.props)
+                .filter(|props| props["action"]["args"]["terminal"] == "t1")
+                .map(|props| props["title"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            assert!(this.model.settle("tab", 1));
+            this.apply_listings(listing("blocked"), None, window, cx);
+            assert!(this.listed_once && this.listing_authoritative);
+            assert!(alerts(this).is_empty());
+            assert_eq!(this.model.tab("tab").unwrap().settled, Some(1));
+            let mut expected = Vec::new();
+            for (reconnect, word, title) in [
+                (false, "blocked", "Agent needs you"), (false, "idle", "Agent finished"),
+                (true, "blocked", "Agent needs you"), (true, "idle", "Agent finished"),
+            ] {
+                this.apply_listings(listing("working"), None, window, cx);
+                assert!(this.model.settle("tab", 2));
+                if reconnect {
+                    this.reconnected(crate::hc::offline(), cx);
+                } else {
+                    this.apply_listings(super::TerminalListing::Incomplete, None, window, cx);
+                }
+                assert!(this.listed_once && !this.listing_authoritative);
+                let local = this.documents.entry(String::new()).or_default();
+                local.document = Some(Default::default());
+                local.available = true;
+                this.documents_watching = true;
+                this.model.agents.insert("ended".into(), Default::default());
+                this.tend_terminals(false, window, cx);
+                assert!(this.model.agents.contains_key("ended"));
+                assert_eq!(this.model.tab("tab").unwrap().settled, Some(2));
+                this.apply_listings(listing(word), None, window, cx);
+                assert!(this.listed_once && this.listing_authoritative);
+                assert!(!this.model.agents.contains_key("ended"));
+                assert_eq!(this.model.tab("tab").unwrap().settled, None);
+                expected.push(title);
+                assert_eq!(alerts(this), expected);
+                this.apply_listings(listing(word), None, window, cx);
+                assert_eq!(alerts(this), expected, "replaying a snapshot cannot repeat an alert");
+            }
+        });
+    }
+
+    #[test]
+    fn terminal_cleanup_needs_a_listing_and_preserves_offline_attention() {
+        in_own_process("prune_ended_terminals");
+    }
+
+    #[gpui::test]
+    fn prune_ended_terminals(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("prune_ended_terminals") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "row", "children": [
+                {"id":"fixed","type":"block","hidden":true,"content":{"terminal":"chrome"}}
+            ],
+            "floating":[{"id":"float","hidden":true,"edge":"left","align":"center","content":{"terminal":"floating"}}]
+        }));
+        view.update_in(cx, |this, window, cx| {
+            let saved = || -> serde_json::Value {
+                serde_json::from_slice(&std::fs::read(super::file("view.json")).unwrap()).unwrap()
+            };
+            for machine in ["", "offline", "online"] {
+                let slot = this.documents.entry(machine.into()).or_default();
+                slot.document = Some(Default::default());
+                slot.available = machine != "offline";
+            }
+            this.documents.entry("loading".into()).or_default().available = true;
+            this.model.add_space("s", "work", "/work", super::Tab::new("tab", "", "pane", "in-tab"));
+            this.open_overlay("peek".into(), json!({"kind":"window", "layout":{
+                "id":"peek-root", "type":"row", "children":[
+                    {"id":"hidden", "type":"block", "hidden":true, "content":{"terminal":"overlay"}},
+                    {"id":"shown", "type":"block", "content":{"terminal":"attached"}}
+                ]
+            }}), window, cx);
+            assert!(!this.terms.values().any(|t| t.address == "overlay"));
+            assert!(this.terms.values().any(|t| t.address == "attached"));
+            this.swapped.insert("pane".into(), "swapped".into());
+            this.born.borrow_mut().insert("born".into(), std::time::Instant::now());
+            this.changing_terminals.insert("moving".into());
+            this.closing_terminals.insert("closing".into(), false);
+            let kept = ["live", "in-tab", "chrome", "floating", "overlay", "attached", "swapped", "born", "moving", "closing", "offline/t1", "loading/t1", "unknown/t1"];
+            for addr in kept.into_iter().chain(["ended", "online/t2"]) {
+                this.model.agents.insert(addr.into(), Default::default());
+                this.cwds.insert(addr.into(), "/work".into());
+                this.model.folder_info.insert(addr.into(), Default::default());
+            }
+            this.model.agents.insert("late/t3".into(), Default::default());
+            this.initial_view = Some(crate::mirror::View::capture(&this.model));
+            this.model.agents.remove("late/t3");
+            assert!(!this.listed_once && !this.listing_authoritative);
+            this.documents_watching = true;
+            this.remote_status_ok = true;
+            this.tend_terminals(false, window, cx);
+            assert!(!this.listed_once);
+            this.save_view();
+            assert!(saved()["attention"]["ended"].is_object());
+            this.terminals_listed(json!({"terminals":[{"address":"live"}]}), window, cx);
+            let after = saved();
+            let initial = serde_json::to_value(&this.initial_view).unwrap();
+            for addr in kept.into_iter().chain(["ended", "online/t2"]) {
+                let keep = kept.contains(&addr);
+                assert_eq!(this.model.agents.contains_key(addr), keep, "agents {addr}");
+                assert_eq!(this.cwds.contains_key(addr), keep, "cwds {addr}");
+                assert_eq!(this.model.folder_info.contains_key(addr), keep, "folder {addr}");
+                assert_eq!(after["attention"][addr].is_object(), keep, "saved {addr}");
+                assert_eq!(initial["attention"][addr].is_object(), keep, "initial {addr}");
+            }
+            assert!(after["attention"]["late/t3"].is_object());
+            this.documents.remove("online");
+            this.save_view();
+            assert!(saved()["attention"].get("online/t2").is_none());
+            this.documents_watching = false;
+            this.documents.get_mut("offline").unwrap().available = true;
+            this.tend_terminals(false, window, cx);
+            assert!(this.model.agents.contains_key("offline/t1"));
+            this.documents_watching = true;
+            super::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+            this.tend_terminals(false, window, cx);
+            assert!(this.model.agents.contains_key("offline/t1"));
+            assert!(saved()["attention"]["offline/t1"].is_object());
+            super::QUITTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            this.close_overlay("peek", window, cx);
+            this.swapped.remove("pane");
+            this.tend_terminals(false, window, cx);
+            assert!(!this.model.agents.contains_key("offline/t1"));
+            assert!(saved()["attention"].get("offline/t1").is_none());
+            let initial = serde_json::to_value(&this.initial_view).unwrap();
+            for addr in ["overlay", "attached", "swapped"] {
+                assert!(!this.model.agents.contains_key(addr));
+                assert!(saved()["attention"].get(addr).is_none());
+                assert!(initial["attention"].get(addr).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn settings_reload_changes_history_on_the_attached_terminal() {
+        in_own_process("live_scrollback");
+    }
+
+    #[gpui::test]
+    fn live_scrollback(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("live_scrollback") { return; }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "fixed", "type": "block", "content": { "terminal": "t1" }
+        }));
+        view.update_in(cx, |this, window, cx| {
+            let terminal = this.terms["fixed"].view.clone();
+            let output = b"terminal output\r\n".repeat(4_000);
+            terminal.update(cx, |term, cx| term.ingest_test_output(&output, cx));
+            let total = terminal.read(cx).scroll_metrics().unwrap().total;
+            assert!(total >= 4_000);
+            for (requested, expected) in [(1, 500), (200_000, 100_000)] {
+                let settings = json!({"terminal_scrollback_lines": requested});
+                std::fs::write(crate::settings::path(), settings.to_string()).unwrap();
+                this.watched.settings = None;
+                this.reload_config(window, cx);
+                assert_eq!(crate::settings::get().terminal_scrollback_lines, expected);
+                assert_eq!(terminal.entity_id(), this.terms["fixed"].view.entity_id());
+                let retained = terminal.read(cx).scroll_metrics().unwrap().total;
+                assert!(retained < total && retained > 0);
+                if expected == 100_000 {
+                    terminal.update(cx, |term, cx| term.ingest_test_output(&output, cx));
+                    assert!(terminal.read(cx).scroll_metrics().unwrap().total > total);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn layout_terminals_survive_stream_loss_until_confirmed_closed() {
         in_own_process("layout_terminal_stream_loss");
     }
@@ -9240,6 +9663,58 @@ export default class Probe extends View {
         cx.run_until_parked();
         assert_eq!(read(cx), serde_json::Value::Null);
         drop((pane, float)); // Detached views still exist when the mod receives null.
+    }
+
+    #[test]
+    fn shared_updates_only_refresh_copies_that_read_the_key() {
+        in_own_process("shared_readers");
+    }
+
+    #[gpui::test]
+    fn shared_readers(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("shared_readers") { return; }
+        let probe = r#"import { View, div } from "gpui-kit";
+import { props, shared, setShared, nextCommand } from "herdr";
+export default class Probe extends View {
+  init() {
+    this.draws = 0;
+    this.key = props().key;
+    if (this.key === "b") {
+      shared("b");
+      nextCommand().then(() => { shared("callback"); setShared("heard", true); });
+    }
+  }
+  render() {
+    if (this.key === "a") shared("a");
+    setShared("draws." + this.key, ++this.draws);
+    return div();
+  }
+}"#;
+        let layout = json!({ "id": "root", "type": "row", "children": [
+            { "id": "first", "type": "block", "content": { "mod": "reader", "props": {"key":"a"} } },
+            { "id": "second", "type": "block", "content": { "mod": "reader", "props": {"key":"b"} } }
+        ] });
+        let (_view, cx) = open_window(cx, "reader", probe, layout);
+        let draws = || ["draws.a", "draws.b"].map(|k| crate::mods::shared(k).unwrap().as_f64().unwrap());
+        cx.run_until_parked();
+        let [a, b] = draws();
+        assert!(a > 0.0 && b > 0.0);
+        crate::mods::set_shared("b".into(), json!(1));
+        cx.run_until_parked();
+        assert_eq!(draws(), [a, b + 1.0]);
+        crate::mods::set_shared("b".into(), json!(1));
+        crate::mods::set_shared("unread".into(), json!(2));
+        crate::mods::set_shared("a".into(), json!(3));
+        cx.run_until_parked();
+        assert_eq!(draws(), [a + 1.0, b + 1.0]);
+        assert!(crate::mods::send_command("reader", "subscribe"));
+        cx.run_until_parked();
+        assert_eq!(crate::mods::shared("heard"), Some(json!(true)));
+        let [a, b] = draws();
+        crate::mods::set_shared("callback".into(), json!(true));
+        cx.run_until_parked();
+        assert_eq!(draws(), [a, b + 1.0]);
     }
 
     #[test]

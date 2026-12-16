@@ -12,10 +12,12 @@ use gpui_util::ResultExt;
 use image::{ImageError, ImageFormat};
 use scheduler::Instant;
 use std::{
+    cell::Cell,
     fs,
     io::{self},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    rc::Rc,
     str::FromStr,
     sync::Arc,
     time::Duration,
@@ -206,6 +208,12 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 }
 
 impl Img {
+    /// Number of animation timers registered on this test thread.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn animation_timer_count() -> usize {
+        ANIMATION_TIMERS.get()
+    }
+
     /// A list of all format extensions currently supported by this img element
     pub fn extensions() -> &'static [&'static str] {
         // This is the list in [image::ImageFormat::from_extension] + `svg`
@@ -252,6 +260,75 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+}
+
+// HERDR: share the earliest animation deadline within a view. Like ImgState,
+// this belongs to the window's element state, so a cached subtree keeps its
+// timer and a view with no animating images drops it at the end of the draw.
+struct AnimationWake {
+    deadline: Instant,
+    done: Rc<Cell<bool>>,
+    _task: Task<()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ANIMATION_TIMERS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl ImgState {
+    fn animate(&mut self, data: &RenderImage, window: &mut Window, cx: &App) {
+        let duration = |index| {
+            let delay = Duration::from(data.delay(index));
+            if delay.is_zero() {
+                Duration::from_millis(16)
+            } else {
+                delay
+            }
+        };
+        let now = cx.background_executor().now();
+        let start = self.last_frame_time.get_or_insert(now);
+        let mut deadline = *start + duration(self.frame_index);
+        if now >= deadline {
+            self.frame_index = (self.frame_index + 1) % data.frame_count();
+            let next = duration(self.frame_index);
+            // Carry ordinary rendering latency forward, but don't replay a
+            // backlog of missed frames in a tight loop after a long stall.
+            *start = if now - deadline < next { deadline } else { now };
+            deadline = *start + next;
+        }
+
+        let view = window.current_view();
+        let id = GlobalElementId::new(&[ElementId::View(view)]);
+        window.with_element_state(&id, |wake: Option<AnimationWake>, window| {
+            // Layout may cross the earliest deadline before its notification runs.
+            if let Some(wake) = wake
+                && wake.deadline <= deadline
+                && !wake.done.get()
+            {
+                return ((), wake);
+            }
+            let done = Rc::new(Cell::new(false));
+            let delivered = done.clone();
+            let task = window.spawn(cx, async move |cx| {
+                // Only the winner of this layout pass should register a platform timer.
+                let remaining = deadline.saturating_duration_since(cx.background_executor().now());
+                if !remaining.is_zero() {
+                    #[cfg(any(test, feature = "test-support"))]
+                    ANIMATION_TIMERS.set(ANIMATION_TIMERS.get() + 1);
+                    cx.background_executor().timer(remaining).await;
+                }
+                cx.update(move |window, cx| {
+                    delivered.set(true);
+                    if window.is_window_active() && !cx.reduce_motion() {
+                        cx.notify(view);
+                    }
+                })
+                .ok();
+            });
+            ((), AnimationWake { deadline, done, _task: task })
+        });
+    }
 }
 
 /// The image layout state between frames
@@ -332,26 +409,8 @@ impl Element for Img {
 
                             if let Some(state) = &mut state {
                                 state.frame_index = state.frame_index.min(max_frame_index);
-                                if frame_count > 1 && !cx.reduce_motion() {
-                                    if window.is_window_active() {
-                                        let current_time = Instant::now();
-                                        if let Some(last_frame_time) = state.last_frame_time {
-                                            let elapsed = current_time - last_frame_time;
-                                            let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
-
-                                            if elapsed >= frame_duration {
-                                                state.frame_index =
-                                                    (state.frame_index + 1) % frame_count;
-                                                state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
-                                            }
-                                        } else {
-                                            state.last_frame_time = Some(current_time);
-                                        }
-                                    } else {
-                                        state.last_frame_time = None;
-                                    }
+                                if frame_count > 1 && window.is_window_active() && !cx.reduce_motion() {
+                                    state.animate(&data, window, cx);
                                 } else {
                                     state.last_frame_time = None;
                                 }
@@ -391,14 +450,6 @@ impl Element for Img {
                                     }
                                     _ => Length::Definite(image_size.height.into()),
                                 };
-                            }
-
-                            if global_id.is_some()
-                                && data.frame_count() > 1
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
-                            {
-                                window.request_animation_frame();
                             }
                         }
                         Some(_err) => {

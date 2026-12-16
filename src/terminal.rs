@@ -625,6 +625,13 @@ impl TerminalView {
         g.refresh_theme(&vt::theme(), cell, None);
     }
 
+    pub fn set_scrollback_lines(&mut self, lines: u32, cx: &mut Context<Self>) {
+        self.grid.borrow_mut().vt.set_scrollback_lines(lines);
+        self.selection_changed(cx);
+        self.publish_scroll_if_changed(cx);
+        cx.notify();
+    }
+
     /// Its title as shown (see `shown_title`); news only when that changed.
     fn set_title(&mut self, title: &str, cx: &mut Context<Self>) {
         let shown = shown_title(title);

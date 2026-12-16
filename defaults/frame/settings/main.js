@@ -36,6 +36,21 @@ const APPEARANCES = [
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
 
+// layout() precedes option projection. Apply only the root's scrollback patches, in file order.
+function layoutScrollbackOverride(shown, options, unavailable) {
+  let lines = Number.isFinite(shown?.terminal_scrollback_lines) ? shown.terminal_scrollback_lines : null;
+  for (const [key, opt] of Object.entries(shown?.options ?? {})) {
+    if (opt.kind !== "switch" && opt.kind !== "choice") continue;
+    // Blocked switches report "on"/"off" instead of booleans. An explicit null leaves no active branch.
+    const { active = options[key] } = unavailable[key] ?? {};
+    if (active == null) continue;
+    const branch = typeof active === "boolean" ? (active ? "on" : "off") : active;
+    const patch = opt.set?.[branch]?.[shown.id];
+    if (patch && Object.hasOwn(patch, "terminal_scrollback_lines")) lines = patch.terminal_scrollback_lines;
+  }
+  return lines;
+}
+
 export default class Settings extends View {
   init(_props, cx) {
     const asked = props()?.section;
@@ -344,7 +359,7 @@ export default class Settings extends View {
       });
   }
 
-  layoutPicker(t, cx) {
+  layoutPicker(t, cx, shown = layout(), activeOptions, unavailable) {
     const current = shared("layout") ?? "main";
     // Shipped looks in the welcome's order, then the person's own; new files show up by themselves.
     const shipped = Object.keys(LOOKS);
@@ -353,8 +368,8 @@ export default class Settings extends View {
     const details = names.includes(current) ? names : [...names, current];
     if (details.join("\n") !== this.previewsOf) this.loadPreviews(details, cx);
     const others = names.filter((name) => name !== current);
-    const title = this.layoutDisplayTitle(current, layout()?.title?.trim() || this.layoutTitle(current));
-    const options = this.layoutOptionRows(t);
+    const title = this.layoutDisplayTitle(current, shown?.title?.trim() || this.layoutTitle(current));
+    const options = this.layoutOptionRows(t, shown, activeOptions, unavailable);
     const active = h_flex().w_full().px(16).py(14).gap(16).items_center().flex_wrap()
       .child(this.layoutTile(t, current, true, title).w(162).max_w_full().child(this.layoutThumbnail(t, current, 86)))
       .child(v_flex().flex_grow(1).flex_basis(125).min_w(0).gap(5)
@@ -377,16 +392,13 @@ export default class Settings extends View {
           })))));
   }
 
-  layoutOptionRows(t) {
-    const shown = layout();
-    const unavailable = unavailableLayoutOptions();
+  layoutOptionRows(t, shown = layout(), active = layoutOptions(), unavailable = unavailableLayoutOptions()) {
     const entries = Object.entries(shown?.options ?? {}).filter(([, option]) => option.kind === "switch" || option.kind === "choice");
     if (!entries.length) return null;
 
     const name = shared("layout");
     const title = this.layoutDisplayTitle(name, shown.title?.trim() || this.layoutTitle(name));
     const localizeOption = name === "main";
-    const active = layoutOptions();
     const change = (key, edit, cx) => this.change((p) => {
       const layouts = p.layouts;
       const previous = layouts && Object.hasOwn(layouts, name) ? layouts[name] : undefined;
@@ -671,11 +683,24 @@ export default class Settings extends View {
   look(t, cx) {
     const s = settings();
     const p = this.person;
+    const shown = layout();
+    const activeOptions = shown?.options ? layoutOptions() : {};
+    const unavailable = shown?.options ? unavailableLayoutOptions() : {};
     // Numbers come back from the host as 32-bit floats: 1.1 reads as 1.100000023841858.
     const same = (a, b) => (typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 1e-4 : a === b);
     const own = (key, composed, def) => !same(p[key] ?? def, composed);
     const size = (key, value, d, cx) => this.change((q) => (q[key] = Math.max(8, Math.min(32, (q[key] ?? value) + d))), cx);
     const step = (key, value, d, lo, hi, cx) => this.change((q) => (q[key] = Math.round(Math.max(lo, Math.min(hi, (q[key] ?? value) + d)) * 100) / 100), cx);
+    // A hand-edited value outside the range is clamped by the app, not a layout override.
+    const scrollback = (lines) => Math.max(500, Math.min(100000, lines));
+    const personalScrollback = scrollback(p.terminal_scrollback_lines ?? 10000);
+    const layoutScrollback = shown == null
+      ? personalScrollback !== s.terminal_scrollback_lines
+      : layoutScrollbackOverride(shown, activeOptions, unavailable) != null;
+    const scrollbackBy = (delta) => (_e, cx) => this.change((q) => {
+      const current = scrollback(q.terminal_scrollback_lines ?? 10000);
+      q.terminal_scrollback_lines = scrollback(current + delta);
+    }, cx);
     const fontRow = (which, sizeKey, title, family, def, sizeNow) =>
       this.row(
         t,
@@ -720,6 +745,14 @@ export default class Settings extends View {
           this.stepper(t, `st-${key}`, `${Math.round(s[key] * 100)}%`, by(-step), by(step)),
         );
       }),
+      this.row(
+        t,
+        "Terminal scrollback lines",
+        layoutScrollback
+          ? `This layout uses ${s.terminal_scrollback_lines} lines. Your setting applies to layouts without a limit of their own.`
+          : "Lowering this limit can discard older lines.",
+        this.stepper(t, "st-terminal_scrollback_lines", String(personalScrollback), scrollbackBy(-500), scrollbackBy(500)),
+      ),
       fontRow("ui_font", null, "Interface font", s.ui_font_family, DEFAULT_UI_FONT),
     ];
     return v_flex()
@@ -728,7 +761,7 @@ export default class Settings extends View {
       .child(this.group(t, "Language", [
         this.row(t, "Interface language", "The language of menus, panels and messages.", this.languagePicker(t, cx)),
       ]))
-      .child(this.layoutPicker(t, cx))
+      .child(this.layoutPicker(t, cx, shown, activeOptions, unavailable))
       .child(this.group(t, "Theme", [
         this.row(t, "Appearance", "Light or dark, or as your system is now.", this.appearancePicker(t)),
         this.row(t, "Dark", null, this.themePicker(t, false)),

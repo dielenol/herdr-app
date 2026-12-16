@@ -132,6 +132,7 @@ fn read_fields(raw: &Value, path: &mut Vec<String>, fields: &mut Vec<Field>) -> 
                 | "terminal_line_height"
                 | "terminal_cell_width"
                 | "terminal_scroll_speed"
+                | "terminal_scrollback_lines"
                 | "ui_font"
                 | "terminal_padding"
                 | "terminal_opacity",
@@ -185,6 +186,7 @@ fn validate_literal(path: &[String], value: &Value) -> Result<(), &'static str> 
         "terminal_line_height" | "terminal_cell_width" | "terminal_scroll_speed" => {
             number_in(value, -f64::from(f32::MAX), f64::from(f32::MAX))
         }
+        "terminal_scrollback_lines" => value.as_u64().is_some_and(|n| (500..=100_000).contains(&n)),
         "font_size" => number_in(value, 6.0, 72.0),
         "font_weight" | "font_weight_bold" => number_in(value, 100.0, 900.0),
         "terminal_opacity" | "veil" => number_in(value, 0.0, 1.0),
@@ -661,6 +663,8 @@ mod tests {
                 "font_size",
             ),
             (json!({"on": {"root": {"gap": -1}}}), "gap"),
+            (json!({"on": {"root": {"terminal_scrollback_lines": 499}}}), "terminal_scrollback_lines"),
+            (json!({"on": {"root": {"terminal_scrollback_lines": 500.5}}}), "terminal_scrollback_lines"),
             (json!({"on": {"side": {"size": {"px": -60}}}}), "px"),
             (json!({"on": {"side": {"size": {"weight": 0}}}}), "weight"),
             (

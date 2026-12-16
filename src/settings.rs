@@ -363,6 +363,8 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
     t
 }
 
+const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
+
 /// settings.json: preferences used where a layout leaves its look unset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -400,6 +402,8 @@ pub struct Person {
     pub terminal_cell_width: f32,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     pub terminal_scroll_speed: f32,
+    /// Physical lines of history per terminal, also bounded by storage size.
+    pub terminal_scrollback_lines: u32,
     /// The panels' font (their sizes follow zoom).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,
@@ -501,6 +505,7 @@ impl Default for Person {
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
+            terminal_scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             ui_font: None,
             telemetry: true,
             clipboard_write: true,
@@ -536,6 +541,8 @@ pub struct Settings {
     pub terminal_cell_width: f32,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     pub terminal_scroll_speed: f32,
+    /// Physical lines of history per terminal, also bounded by storage size.
+    pub terminal_scrollback_lines: u32,
     pub ui_font_family: String,
     pub ui_font_size: f32,
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
@@ -597,6 +604,7 @@ impl Default for Settings {
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
+            terminal_scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             ui_font_family: "Geist".into(),
             ui_font_size: 13.0,
             zoom: 1.0,
@@ -644,6 +652,7 @@ impl Settings {
             terminal_line_height: look.terminal_line_height.unwrap_or(person.terminal_line_height).clamp(0.8, 2.0),
             terminal_cell_width: look.terminal_cell_width.unwrap_or(person.terminal_cell_width).clamp(0.8, 2.0),
             terminal_scroll_speed: look.terminal_scroll_speed.unwrap_or(person.terminal_scroll_speed).clamp(0.1, 5.0),
+            terminal_scrollback_lines: look.terminal_scrollback_lines.unwrap_or(person.terminal_scrollback_lines).clamp(500, 100_000),
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
             ui_font_size: d.ui_font_size,
             zoom: person.zoom,
@@ -1206,6 +1215,22 @@ mod tests {
         let person = Person { terminal_line_height: 5.0, terminal_scroll_speed: 0.0, ..default };
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert_eq!((s.terminal_line_height, s.terminal_scroll_speed), (2.0, 0.1));
+    }
+
+    #[test]
+    fn scrollback_defaults_roundtrips_and_clamps_after_layout_overrides() {
+        let none = crate::layout::Look::default();
+        let person: Person = serde_json::from_str("{}").unwrap();
+        assert_eq!(Settings::compose(&person, &none, true).terminal_scrollback_lines, 10_000);
+        for (input, expected) in [(0, 500), (500, 500), (2_345, 2_345), (100_000, 100_000), (999_999, 100_000)] {
+            let person: Person = serde_json::from_value(serde_json::json!({"terminal_scrollback_lines":input})).unwrap();
+            let saved = person_text(&person, "{}").unwrap();
+            let restored: Person = serde_json::from_str(&saved).unwrap();
+            assert_eq!(Settings::compose(&restored, &none, true).terminal_scrollback_lines, expected);
+            let look = serde_json::from_value(serde_json::json!({"terminal_scrollback_lines":input})).unwrap();
+            assert_eq!(Settings::compose(&Person::default(), &look, true).terminal_scrollback_lines, expected);
+        }
+        assert!(serde_json::from_str::<Person>(r#"{"terminal_scrollback_lines":1.5}"#).is_err());
     }
 
     #[test]

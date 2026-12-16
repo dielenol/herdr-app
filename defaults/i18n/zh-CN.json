@@ -90,6 +90,8 @@
     "Zoom": "缩放",
     "Everything: terminals, panels, text.": "全部内容:终端、面板、文字。",
     "Terminal font": "终端字体",
+    "Terminal scrollback lines": "终端回滚行数",
+    "Lowering this limit can discard older lines.": "调低上限可能会删除较早的输出。",
     "Interface font": "界面字体",
     "Option key": "Option 键",
     "Alt": "Alt",
@@ -325,6 +327,7 @@
     "Priority": "优先级"
   },
   "patterns": {
+    "This layout uses {} lines. Your setting applies to layouts without a limit of their own.": "当前布局固定为 {} 行。个人设置仅适用于未指定回滚行数的布局。",
     "Focus pane {}": "聚焦窗格 {}",
     "Swap pane {}": "与窗格 {} 交换",
     "Theme: {}": "主题:{}",

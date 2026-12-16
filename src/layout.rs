@@ -202,6 +202,9 @@ pub struct Look {
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_scroll_speed: Option<f32>,
+    /// Physical scrollback lines per terminal, 500..100000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_scrollback_lines: Option<u32>,
     /// The mods' font.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,

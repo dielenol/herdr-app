@@ -94,6 +94,8 @@ let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 const commands: string[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
+let activeOptions: Record<string, boolean | string> = {};
+let appliedScrollback = 10000;
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
 const values: Record<string, any> = {
@@ -111,13 +113,15 @@ const values: Record<string, any> = {
     if (wslList instanceof Error) throw wslList;
     return wslList;
   },
-  layout: () => otherLayouts[shown.name] ?? shown,
+  layout: () => shown.name ? otherLayouts[shown.name] ?? shown : null,
+  settings: () => ({ terminal_scrollback_lines: appliedScrollback }),
+  themes: () => [],
   layouts: () => ["example", ...Object.keys(otherLayouts)],
   run: (cmd: string, args: { name: string }) => {
     commands.push(cmd);
     if (cmd === "layout.switch") shown.name = args.name;
   },
-  layoutOptions: () => ({}),
+  layoutOptions: () => activeOptions,
   unavailableLayoutOptions: () => unavailable,
   shared: () => shown.name,
   appHome: () => "/home",
@@ -140,7 +144,10 @@ const values: Record<string, any> = {
 };
 const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
 const args = names.map(name => values[name] ?? (() => undefined));
-const Settings = new Function("herdr", ...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))({ translateText: (text: string) => translateText(text) }, ...args);
+const body = source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "class Settings");
+const { Settings, layoutScrollbackOverride } = new Function("herdr", ...names, `${body}\nreturn { Settings, layoutScrollbackOverride };`)(
+  { translateText: (text: string) => translateText(text) }, ...args,
+);
 
 function settled(invoke: (cx: unknown) => void) {
   return new Promise<void>((done) => {
@@ -184,6 +191,139 @@ test("a change writes settings.json, keeping what else it holds", async () => {
   expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, wsl: "Ubuntu" });
   expect(view.person).toEqual({ font_size: 15, wsl: "Ubuntu" });
   expect(toasts).toEqual([]);
+});
+
+function scrollbackTest(name: string, fixture: {
+  personal?: number;
+  root?: number;
+  options?: Record<string, unknown>;
+  active?: typeof activeOptions;
+  unavailable?: typeof unavailable;
+  // The host's projected limit, before applying personal settings.
+  override?: number;
+}) {
+  test(`scrollback ${name}`, async () => {
+    const { personal, root, options, override } = fixture;
+    record = true;
+    try {
+      // Node flattens Look into the layout root, before applying option sets.
+      const layout = {
+        id: "frame", title: "Custom", type: "row", children: [{ id: "panel", type: "row", children: [] }], options,
+        ...(root === undefined ? {} : { terminal_scrollback_lines: root }),
+      };
+      otherLayouts = { custom: layout };
+      activeOptions = fixture.active ?? {};
+      unavailable = fixture.unavailable ?? {};
+      const projected = layoutScrollbackOverride(layout, activeOptions, unavailable);
+      expect(projected).toBe(override ?? null);
+      const initial = personal ?? 10000;
+      const hint = override === undefined
+        ? "Lowering this limit can discard older lines."
+        : `This layout uses ${override} lines. Your setting applies to layouts without a limit of their own.`;
+      for (const [button, delta] of [["minus", -500], ["plus", 500]] as const) {
+        resetDisk(personal === undefined ? null : JSON.stringify({ terminal_scrollback_lines: personal }));
+        shown.name = "custom";
+        const view = new Settings();
+        view.previews = {};
+        await view.load();
+        const render = (expected: number) => {
+          const saved = JSON.parse(disk.raw ?? "{}").terminal_scrollback_lines ?? 10000;
+          appliedScrollback = projected ?? saved;
+          expect(appliedScrollback).toBe(override ?? expected);
+          const tree = view.look({}, { spawn() {} });
+          const text = [...renderedItems(tree)].filter((item) => typeof item === "string");
+          const start = text.indexOf("Terminal scrollback lines");
+          expect(text.slice(start + 1, start + 5)).toEqual([hint, "−", String(expected), "+"]);
+          return tree;
+        };
+        const action = control(render(initial), `st-terminal_scrollback_lines-${button}`)!.click!;
+        await settled((cx) => action(null, cx));
+        expect(disk.writes).toBe(1);
+        expect(JSON.parse(disk.raw!)).toEqual({ terminal_scrollback_lines: initial + delta });
+        render(initial + delta);
+      }
+    } finally {
+      record = false;
+      otherLayouts = {};
+      shown.name = "example";
+      activeOptions = {};
+      unavailable = {};
+      appliedScrollback = 10000;
+    }
+  });
+}
+
+for (const personal of [undefined, 10000, 23500]) {
+  for (const root of [undefined, 500, 10000]) {
+    scrollbackTest(`edits the personal limit (${personal ?? "unset"}) with layout limit ${root ?? "unset"}`, { personal, root, override: root });
+  }
+}
+
+const fixed = { frame: { terminal_scrollback_lines: 10000 } };
+const clear = { frame: { terminal_scrollback_lines: null } };
+const zebra = { ...shown.options.zebra, set: { on: fixed, off: clear } };
+const mode = { ...shown.options.mode, set: { rail: fixed, hide: clear } };
+
+scrollbackTest("switch sets a limit equal to the personal default", {
+  options: { zebra }, active: { zebra: true }, override: 10000,
+});
+scrollbackTest("switch clears the root limit and warns before and after edits", {
+  root: 500, options: { zebra }, active: { zebra: false },
+});
+scrollbackTest("choice replaces the root limit", {
+  root: 500, options: { mode }, active: { mode: "rail" }, override: 10000,
+});
+scrollbackTest("choice clears an absent limit", {
+  options: { mode }, active: { mode: "hide" },
+});
+scrollbackTest("blocked switch uses the active off branch", {
+  root: 500, options: { zebra }, active: { zebra: true },
+  unavailable: { zebra: { blocked: { on: ["meter"] }, active: "off" } },
+});
+scrollbackTest("blocked switch uses the active on branch", {
+  options: { zebra }, active: { zebra: false }, override: 10000,
+  unavailable: { zebra: { blocked: { off: ["meter"] }, active: "on" } },
+});
+scrollbackTest("blocked choice uses the active rail branch", {
+  options: { mode }, active: { mode: "hide" }, override: 10000,
+  unavailable: { mode: { blocked: { hide: ["panel"] }, active: "rail" } },
+});
+scrollbackTest("fully blocked switch applies neither branch", {
+  root: 500, options: { zebra }, active: { zebra: false }, override: 500,
+  unavailable: { zebra: { blocked: { on: ["meter"], off: ["panel"] }, active: null } },
+});
+scrollbackTest("later choice clears the switch in declaration order", {
+  root: 500, options: { zebra, mode }, active: { mode: "hide", zebra: true },
+});
+scrollbackTest("later switch overrides the choice in reverse declaration order", {
+  options: { mode, zebra }, active: { zebra: true, mode: "hide" }, override: 10000,
+});
+scrollbackTest("a child limit and unrelated root fields leave the previous override intact", {
+  options: { zebra, mode: { ...mode, set: { hide: { frame: { gap: 8 }, panel: { terminal_scrollback_lines: 500 } } } } },
+  active: { zebra: true, mode: "hide" }, override: 10000,
+});
+
+test("scrollback falls back to the effective limit without a layout and edits the latest personal value", async () => {
+  resetDisk(null);
+  shown.name = "";
+  record = true;
+  try {
+    const view = new Settings();
+    view.previews = {};
+    await view.load();
+    expect([...renderedItems(view.look({}, { spawn() {} }))]).toContain("Lowering this limit can discard older lines.");
+    appliedScrollback = 500;
+    const tree = view.look({}, { spawn() {} });
+    expect([...renderedItems(tree)]).toContain("This layout uses 500 lines. Your setting applies to layouts without a limit of their own.");
+    disk.raw = '{"terminal_scrollback_lines":15500}';
+    const plus = control(tree, "st-terminal_scrollback_lines-plus")!.click!;
+    await settled((cx) => plus(null, cx));
+    expect(JSON.parse(disk.raw!)).toEqual({ terminal_scrollback_lines: 16000 });
+  } finally {
+    record = false;
+    shown.name = "example";
+    appliedScrollback = 10000;
+  }
 });
 
 type Choice = (value: string, cx: unknown) => void;

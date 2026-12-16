@@ -9,7 +9,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HEADER: usize = 9;
 const WSL_HELLO_TIMEOUT: Duration = Duration::from_secs(45);
@@ -51,6 +51,8 @@ pub struct EventLines {
     seq: u64,
     /// Every terminal the stream describes, in its order (schema/README.md, Events).
     terminals: Vec<Value>,
+    /// Only a complete snapshot can establish that a terminal is missing.
+    terminals_valid: bool,
     /// Each terminal's highest `herdr.seen` among the label changes since the
     /// last `take_seen`: `terminals` keeps only the last, which may hide a
     /// write of ours under a later, lower one (docs/labels.md).
@@ -67,11 +69,82 @@ pub struct Pushed {
     pub terminals: bool,
 }
 
+/// A missing snapshot cannot be repaired by incremental events. Close just
+/// that channel and retry on a later tick, without blocking other core work.
+#[derive(Default)]
+pub struct EventSubscription {
+    stream: Option<(u32, async_channel::Receiver<Stream>)>,
+    pub lines: EventLines,
+    retry: Option<(Instant, Duration)>,
+}
+
+impl EventSubscription {
+    pub fn watching(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    pub fn poll(&mut self, core: &Core, now: impl Fn() -> Instant) -> Pushed {
+        let mut changed = Pushed::default();
+        if self.stream.is_none() {
+            if self.retry.is_some_and(|(until, _)| now() < until) {
+                return changed;
+            }
+            if let Ok((channel, events, snapshot)) = core.subscribe() {
+                self.lines = EventLines::new(&snapshot);
+                self.stream = Some((channel, events));
+                changed = Pushed { docs: true, terminals: true };
+            }
+        }
+        if let Some((channel, events)) = &self.stream {
+            while self.lines.has_valid_terminals() {
+                match events.try_recv() {
+                    Ok(Stream::Data(bytes)) => {
+                        let pushed = self.lines.push(&bytes);
+                        changed.docs |= pushed.docs;
+                        changed.terminals |= pushed.terminals;
+                        core.credit(*channel, bytes.len());
+                    }
+                    Err(async_channel::TryRecvError::Empty) => {
+                        self.retry = None;
+                        return changed;
+                    }
+                    _ => {
+                        self.stream = None;
+                        changed.docs = true;
+                        return changed;
+                    }
+                }
+            }
+            core.detach(*channel);
+            self.stream = None;
+            self.lines = EventLines::default();
+        }
+        let delay = self.retry.map_or(Duration::from_secs(1), |(_, last)| (last * 2).min(Duration::from_secs(5)));
+        self.retry = Some((now() + delay, delay));
+        Pushed::default()
+    }
+}
+
 impl EventLines {
     /// From `events.subscribe`'s reply: its `seq` and `terminals`.
     pub fn new(snapshot: &Value) -> Self {
-        let terminals = snapshot["terminals"].as_array().cloned().unwrap_or_default();
-        EventLines { seq: snapshot["seq"].as_u64().unwrap_or(0), terminals, resynced: true, ..Default::default() }
+        let mut lines = EventLines::default();
+        lines.snapshot(snapshot);
+        lines
+    }
+
+    fn snapshot(&mut self, snapshot: &Value) {
+        self.seq = snapshot["seq"].as_u64().unwrap_or(self.seq);
+        let terminals = snapshot["terminals"].as_array();
+        self.terminals_valid = terminals.is_some();
+        if let Some(terminals) = terminals {
+            self.terminals.clone_from(terminals);
+            self.resynced = true;
+        }
+    }
+
+    pub fn has_valid_terminals(&self) -> bool {
+        self.terminals_valid
     }
 
     /// The `herdr.seen` values that went by, and whether a snapshot replaced everything.
@@ -139,11 +212,9 @@ impl EventLines {
             let p = &line["params"];
             match line["method"].as_str() {
                 Some("missed") => {
-                    self.terminals = p["terminals"].as_array().cloned().unwrap_or_default();
-                    self.seq = p["seq"].as_u64().unwrap_or(self.seq);
-                    self.resynced = true;
+                    self.snapshot(p);
                     pushed.docs = true;
-                    pushed.terminals = true;
+                    pushed.terminals |= self.terminals_valid;
                 }
                 Some("event") if p["seq"].as_u64().is_none_or(|s| s > self.seq) => {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
@@ -715,6 +786,77 @@ mod tests {
         assert!(got.terminals && got.docs, "missed: everything again");
         assert_eq!(addresses(&lines), ["t9"]);
         assert!(lines.push(format!("{}\n", json!({"method": "event", "params": {"seq": 21, "type": "doc"}})).as_bytes()).docs);
+    }
+
+    #[test]
+    fn incomplete_event_streams_close_and_resubscribe_with_bounded_backoff() {
+        let (writer, frames) = mpsc::channel::<Vec<u8>>();
+        let (_lost_tx, lost) = async_channel::bounded(1);
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let core = Core {
+            hello: Value::Null, writer, routes: routes.clone(),
+            next_id: AtomicU64::new(1), child: Mutex::new(child), lost,
+        };
+        let peer = std::thread::spawn(move || {
+            let mut channel = 0;
+            let mut closed = Vec::new();
+            for frame in frames {
+                let (id, kind, payload) = read_frame(&mut frame.as_slice()).unwrap();
+                match kind {
+                    DATA => {
+                        let request: Value = serde_json::from_slice(&payload).unwrap();
+                        assert_eq!(request["method"], "events.subscribe");
+                        channel += 1;
+                        let terminals = match channel {
+                            1..=5 => Value::Null,
+                            6 => json!([{"address":"t1","state":"live","status":"working"}]),
+                            7 => json!([{"address":"t1","state":"live","status":"idle"}]),
+                            _ => panic!("unexpected extra subscription"),
+                        };
+                        routes.lock().unwrap().replies.remove(&request["id"].as_u64().unwrap()).unwrap()
+                            .send(Ok(json!({"channel":channel,"seq":channel,"terminals":terminals}))).unwrap();
+                    }
+                    CLOSE => {
+                        assert_eq!(id, channel);
+                        assert!(routes.lock().unwrap().streams.remove(&id).unwrap().is_closed());
+                        closed.push(id);
+                    }
+                    CREDIT => {}
+                    _ => panic!("unexpected frame"),
+                }
+            }
+            assert_eq!(closed, [1, 2, 3, 4, 5, 6]);
+        });
+        let mut sub = EventSubscription::default();
+        let mut now = Instant::now();
+        let ms = Duration::from_millis(1);
+        for seconds in [1, 2, 4, 5, 5] {
+            sub.poll(&core, || now);
+            assert!(!sub.watching());
+            let next_id = core.next_id.load(Ordering::Relaxed);
+            now += Duration::from_secs(seconds) - ms;
+            sub.poll(&core, || now);
+            assert_eq!(core.next_id.load(Ordering::Relaxed), next_id, "retried too early");
+            now += ms;
+        }
+        assert!(sub.poll(&core, || now).terminals && sub.watching());
+        assert_eq!(sub.lines.live()["terminals"][0]["status"], "working");
+        // The peer keeps the stream open. A newer delta cannot fill in the missing snapshot.
+        let missed = json!({"method":"missed","params":{"seq":8,"terminals":null}});
+        let delta = json!({"method":"event","params":{"seq":9,"type":"status","terminal":"t1","data":{"status":"blocked"}}});
+        core.routes.lock().unwrap().streams[&6].try_send(Stream::Data(format!("{missed}\n{delta}\n").into_bytes())).unwrap();
+        assert!(!sub.poll(&core, || now).terminals);
+        assert!(!sub.watching() && !sub.lines.has_valid_terminals());
+        now += Duration::from_secs(1) - ms;
+        sub.poll(&core, || now);
+        assert!(!sub.watching());
+        now += ms;
+        let fresh = sub.poll(&core, || now);
+        assert!(fresh.docs && fresh.terminals && sub.watching(), "success reset the backoff");
+        assert_eq!(sub.lines.live()["terminals"][0]["status"], "idle");
+        drop(core);
+        peer.join().unwrap();
     }
 
     #[test]

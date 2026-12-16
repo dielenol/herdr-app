@@ -723,9 +723,11 @@ const SYNC_OUTPUT: GhosttyMode = 2026;
 const GRAPHEME_CLUSTER: GhosttyMode = 2027;
 const BRACKETED_PASTE: GhosttyMode = 2004;
 const MAX_HOLD: Duration = Duration::from_millis(1000);
-const SCROLLBACK_MAX_LINES: usize = 10_000;
-// Bound memory per terminal; wide or heavily styled rows may hit this first.
-const SCROLLBACK_MAX_BYTES: usize = 10_000_000;
+// Wide or heavily styled rows may hit the storage limit first.
+fn scrollback_max_bytes(lines: u32) -> usize {
+    (lines as usize).saturating_mul(1000).clamp(1_000_000, 100_000_000)
+}
+
 /// Units per pixel for selection gestures (see `select`).
 const SUBPIXEL: f32 = 64.0;
 
@@ -775,9 +777,6 @@ impl Vt {
             let mut colors = GhosttyRenderStateColors { size: std::mem::size_of::<GhosttyRenderStateColors>(), ..Default::default() };
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors as *mut _ as *mut c_void);
 
-            ok(ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &SCROLLBACK_MAX_BYTES as *const _ as *const c_void), "scrollback_max_bytes");
-            ok(ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &SCROLLBACK_MAX_LINES as *const _ as *const c_void), "scrollback_max_lines");
-
             let mut gesture = std::ptr::null_mut();
             ok(ghostty_selection_gesture_new(std::ptr::null(), &mut gesture), "selection_gesture_new");
             let ev = |t| {
@@ -819,9 +818,24 @@ impl Vt {
                 placements_cache: RefCell::new(None),
                 win32: Default::default(),
             };
+            vt.set_scrollback_lines(crate::settings::get().terminal_scrollback_lines);
             vt.apply_theme();
             vt
         }
+    }
+
+    /// Ghostty prunes complete history pages immediately when limits shrink.
+    /// Keep the active terminal and its image storage, selection and search.
+    pub fn set_scrollback_lines(&mut self, lines: u32) {
+        let bytes = scrollback_max_bytes(lines);
+        let lines = lines as usize;
+        unsafe {
+            ok(ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes as *const _ as *const c_void), "scrollback_max_bytes");
+            ok(ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines as *const _ as *const c_void), "scrollback_max_lines");
+        }
+        self.placements_cache.get_mut().take();
+        self.seen.clear();
+        self.feed_search();
     }
 
     /// Switches colors live (settings.json changed).
@@ -2444,6 +2458,44 @@ mod tests {
         assert_eq!(spans(6, "abcd日", "日"), vec![(0, 4, 5)], "in the last two columns");
         assert_eq!(spans(5, "abcd日", "d日"), vec![(0, 3, 4), (1, 0, 1)], "wrapped to the next row");
         assert_eq!(spans(20, "日本語 ab", "語 a"), vec![(0, 4, 7)], "a narrow end keeps its own cell");
+    }
+
+    #[test]
+    fn scrollback_limits_change_on_a_running_terminal_and_preserve_the_screen() {
+        let limits = |vt: &Vt| {
+            let read = |key| {
+                let mut value = 0usize;
+                ok(unsafe { ghostty_terminal_get(vt.term, key, &mut value as *mut _ as *mut c_void) }, "scrollback limit");
+                value
+            };
+            (read(GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_LINES), read(GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES))
+        };
+        let mut vt = Vt::new(80, 6);
+        assert_eq!(limits(&vt), (10_000, 10_000_000));
+        vt.write(b"discarded needle\r\n");
+        vt.write(&b"line\r\n".repeat(4_000));
+        vt.write(b"visible needle");
+        vt.start_search("needle");
+        finish_search(&mut vt);
+        assert_eq!(vt.search_progress().total, 2);
+        let before = vt.scrollbar().total;
+        vt.set_scrollback_lines(500);
+        assert_eq!(limits(&vt), (500, 1_000_000));
+        let reduced = vt.scrollbar().total;
+        assert!(reduced < before, "{before} -> {reduced}");
+        finish_search(&mut vt);
+        assert_eq!(vt.search_progress().total, 1);
+        assert_eq!(vt.frame().search_spans.len(), 1);
+        vt.write(b"\x1b[?1049hAlternate");
+        vt.set_scrollback_lines(100_000);
+        assert_eq!(limits(&vt), (100_000, 100_000_000));
+        assert!(vt.alt_screen());
+        vt.write(b"\x1b[?1049l");
+        assert_eq!(vt.scrollbar().total, reduced);
+        assert!(vt.frame().rows.iter().any(|r| r.iter().map(|cell| cell.text.as_str()).collect::<String>().contains("visible needle")));
+        vt.write(&b"more\r\n".repeat(2_000));
+        assert!(vt.scrollbar().total >= reduced + 2_000);
+        assert_eq!(scrollback_max_bytes(u32::MAX), 100_000_000);
     }
 
     #[test]

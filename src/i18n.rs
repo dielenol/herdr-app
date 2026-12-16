@@ -8,6 +8,7 @@
 //! English is the default and the fallback: a string with no entry is drawn as
 //! written.
 
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
@@ -19,6 +20,7 @@ const KO: &str = include_str!("../defaults/i18n/ko.json");
 
 static CURRENT: RwLock<&'static str> = RwLock::new("en");
 
+#[derive(Clone)]
 struct Pattern {
     /// The literal pieces around the `{}`s, in order (one more than there are holes).
     parts: Vec<String>,
@@ -36,6 +38,8 @@ struct Table {
     /// Directions and sort choices inserted by the app.
     pieces: HashMap<String, String>,
     patterns: Vec<Pattern>,
+    /// Still eligible when the input contains no ASCII letters, in specificity order.
+    without_ascii_letters: Vec<Pattern>,
 }
 
 fn load(json: &str) -> Table {
@@ -58,6 +62,10 @@ fn load(json: &str) -> Table {
         .collect();
     // The most specific first: more literal text wins.
     patterns.sort_by_key(|p| std::cmp::Reverse(p.parts.iter().map(String::len).sum::<usize>()));
+    let without_ascii_letters = patterns.iter()
+        .filter(|p| !p.parts.iter().any(|part| part.bytes().any(|b| b.is_ascii_alphabetic())))
+        .cloned()
+        .collect();
     let pieces = strings("pieces").into_iter().collect();
     Table {
         exact,
@@ -66,6 +74,7 @@ fn load(json: &str) -> Table {
         folded,
         pieces,
         patterns,
+        without_ascii_letters,
     }
 }
 
@@ -100,20 +109,17 @@ pub fn install() {
 }
 
 /// `pattern` against `text`: what each `{}` stood for, in order.
-fn capture<'a>(parts: &[String], text: &'a str) -> Option<Vec<&'a str>> {
+fn capture<'a>(parts: &[String], text: &'a str) -> Option<SmallVec<[&'a str; 2]>> {
     let (first, rest) = parts.split_first()?;
-    let mut at = text.strip_prefix(first.as_str())?;
-    let mut out = Vec::new();
-    for (i, part) in rest.iter().enumerate() {
-        if i == rest.len() - 1 {
-            // The last literal piece ends the text.
-            out.push(at.strip_suffix(part.as_str())?);
-        } else {
-            let end = at.find(part.as_str())?;
-            out.push(&at[..end]);
-            at = &at[end + part.len()..];
-        }
+    let (last, inner) = rest.split_last()?;
+    let mut at = text.strip_prefix(first.as_str())?.strip_suffix(last.as_str())?;
+    let mut out = SmallVec::new();
+    for part in inner {
+        let (value, tail) = at.split_once(part.as_str())?;
+        out.push(value);
+        at = tail;
     }
+    out.push(at);
     Some(out)
 }
 
@@ -121,15 +127,13 @@ fn lookup(t: &Table, text: &str) -> Option<String> {
     if let Some(s) = t.exact.get(text) {
         return Some(s.clone());
     }
-    if text.chars().any(|c| c.is_alphabetic()) && text == text.to_uppercase() {
-        if let Some(s) = t.folded.get(&text.to_lowercase()) {
-            return Some(s.clone());
-        }
+    if text.chars().any(char::is_uppercase) && !text.chars().any(char::is_lowercase)
+        && let Some(s) = t.folded.get(&text.to_lowercase())
+    {
+        return Some(s.clone());
     }
-    for p in &t.patterns {
-        if p.parts.len() < 2 {
-            continue;
-        }
+    let patterns = if text.bytes().any(|b| b.is_ascii_alphabetic()) { &t.patterns } else { &t.without_ascii_letters };
+    for p in patterns {
         if let Some(found) = capture(&p.parts, text) {
             let mut out = String::new();
             let mut it = found.into_iter();
@@ -192,6 +196,24 @@ mod tests {
     }
 
     #[test]
+    fn uncased_text_skips_english_patterns_but_keeps_literal_matches() {
+        let ko = table_for("ko").unwrap();
+        for text in ["한글만", "1234", "… 42% ✨", "한글 2/3", "미등록 TXT"] {
+            assert_eq!(lookup(ko, text), None);
+        }
+        let t = load(r#"{"exact":{"한글":"일치","한글 Mix":"혼합"},"patterns":{"{}개":"수량 {}","{}/{}개":"분수 {} of {}","{} agents":"에이전트 {}","{} agents {}개":"영문 {} {}"}}"#);
+        assert_eq!(t.without_ascii_letters.len(), 2);
+        assert_eq!(lookup(&t, "한글").as_deref(), Some("일치"));
+        assert_eq!(lookup(&t, "한글 MIX").as_deref(), Some("혼합"));
+        assert_eq!(lookup(&t, "한글 MiX"), None);
+        assert_eq!(lookup(&t, "두개").as_deref(), Some("수량 두"));
+        assert_eq!(lookup(&t, "3/4개").as_deref(), Some("분수 3 of 4"));
+        assert_eq!(lookup(&t, "A개").as_deref(), Some("수량 A"));
+        assert_eq!(lookup(&t, "팀 agents 3개").as_deref(), Some("영문 팀 3"));
+        assert_eq!(lookup(&t, "한글 agents").as_deref(), Some("에이전트 한글"));
+    }
+
+    #[test]
     fn other_languages_fall_back_to_english() {
         assert_eq!(normalize("fr"), "en");
         assert_eq!(normalize("zh-cn"), "zh-CN");
@@ -210,6 +232,13 @@ mod tests {
         assert_eq!(normalize("KO"), "ko");
         assert_eq!(lookup(t, "Try again").as_deref(), Some("다시 시도"));
         assert_eq!(lookup(t, "3 agents").as_deref(), Some("에이전트 3개"));
+    }
+
+    #[test]
+    fn scrollback_hints_show_the_layout_limit_in_each_translation() {
+        let hint = "This layout uses 500 lines. Your setting applies to layouts without a limit of their own.";
+        assert_eq!(lookup(table_for("ko").unwrap(), hint).as_deref(), Some("이 레이아웃은 500줄로 고정됩니다.\n줄 수를 정하지 않은 레이아웃은 개인 설정을 따릅니다."));
+        assert_eq!(zh(hint).as_deref(), Some("当前布局固定为 500 行。个人设置仅适用于未指定回滚行数的布局。"));
     }
 
     #[test]
