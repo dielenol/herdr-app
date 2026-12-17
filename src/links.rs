@@ -46,6 +46,155 @@ pub fn find(text: &str, at: usize) -> Option<Range<usize>> {
     None
 }
 
+/// Additional spellings are guesses, never links until the resolver verifies
+/// them as files. Keep the original Ghostty match for URLs and mod handlers.
+const MAX_FILE_CANDIDATES: usize = 12;
+const MAX_JOINED_CANDIDATES: usize = 4;
+
+fn ascii_extension(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn before_particle(raw: &str) -> Option<&str> {
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    let stem = name.trim_end_matches(|c| matches!(c, '\u{ac00}'..='\u{d7a3}'));
+    let coordinates = !stem.ends_with('.') && without_suffix(stem, true) != stem;
+    (stem.len() < name.len() && (ascii_extension(stem) || coordinates)).then_some(stem)
+}
+
+/// Don't let a catch-all mod turn a discarded suffix back into a link.
+pub fn trailing_text(raw: &str, at: usize) -> bool {
+    let end = raw[at..].find(' ').map_or(raw.len(), |i| at + i);
+    before_particle(&raw[..end]).is_some_and(|stem| at >= stem.len())
+        || raw[..end].rsplit(' ').skip(1).any(|word| ascii_extension(without_suffix(word, true)) || before_particle(word).is_some())
+}
+
+fn drive_path(raw: &str) -> bool {
+    matches!(raw.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Include spaces on either side of the pointer, but never span a second
+/// root or a URL. Bound both the search window and the number of probes:
+/// each WSL probe can start a process.
+pub fn file_candidates(text: &str, at: usize, matched: Option<Range<usize>>, damaged_mark: bool, joined: bool) -> Vec<Range<usize>> {
+    const WORDS: usize = 8;
+    static RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // After a space, parentheses must lead into an extension or a
+        // separator. A trailing annotation such as " (1권)" stays outside.
+        let chars = r"[\w\-.~:/\\?#@!$&*+;=%]";
+        let parens = r"\([\w .-]+\)";
+        let word = format!(r"(?:{chars}+|{parens}(?:\.\w|[/\\]){chars}*)(?:{parens}{chars}*)*");
+        regex::Regex::new(&format!("{word}(?: {word})*")).unwrap()
+    });
+    if !text.is_char_boundary(at) {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut restored = Vec::new();
+    let mut add = |range: Range<usize>| {
+        if range.contains(&at) {
+            if let Some(stem) = before_particle(&text[range.clone()])
+                && at < range.start + stem.len()
+            {
+                ranges.push(range.start..range.start + stem.len());
+            }
+            ranges.push(range);
+        }
+    };
+    if let Some(range) = matched.clone() {
+        if has_scheme(&text[range.clone()]) {
+            return vec![range];
+        }
+        // Rooted paths without a dot before the first space can consume
+        // every following word. Try the ends of those words too.
+        for (i, _) in text[at..range.end].match_indices(' ').take(WORDS) {
+            add(range.start..at + i);
+        }
+        add(range);
+    }
+    if let Some(run) = RUN.find_iter(text).find(|m| m.range().contains(&at)) {
+        let starts = text[run.start()..at].rmatch_indices(' ').map(|(i, _)| run.start() + i + 1)
+            .chain([run.start()]).take(WORDS);
+        let ends = text[at..run.end()].match_indices(' ').map(|(i, _)| at + i)
+            .chain([run.end()]).take(WORDS);
+        for start in starts {
+            for end in ends.clone() {
+                let raw = &text[start..end];
+                let name = before_particle(raw).unwrap_or(raw);
+                let path = without_suffix(name, true);
+                let drive = drive_path(path);
+                if raw.contains("//") || raw.contains('\\') && !drive
+                    || !drive && path.contains(':')
+                    || raw.split(' ').skip(1).any(|w| w.starts_with('/') || w.starts_with("./") || w.starts_with("../") || w.starts_with("~/") || drive_path(w))
+                {
+                    continue;
+                }
+                let last = path.rsplit(' ').next().unwrap_or_default();
+                if !last.contains(['.', '/', '\\']) || !(drive || path.contains('/') && path.contains('.') || ascii_extension(path)) {
+                    continue;
+                }
+                add(start..end);
+                // A truncated OSC 8 can leave the tail of a filename glued
+                // directly to the first component of the visible path.
+                if let Some((first, _)) = path.split_once('/')
+                    && let Some((stem, tail)) = first.rsplit_once('.')
+                    && !stem.is_empty() && !first.contains(' ')
+                {
+                    let base = start + first.len() - tail.len();
+                    if !stem.is_ascii() && tail.strip_prefix("md").is_some_and(|s| s.starts_with(|c: char| c.is_ascii_uppercase())) {
+                        // Reserve both the literal spelling and its particle-
+                        // free variant at this known boundary, even on joins.
+                        restored.push(base + 2);
+                        add(base + 2..end);
+                    } else if damaged_mark {
+                        // A missing but intact URI is not evidence that an
+                        // arbitrary dotted directory name was truncated.
+                        let extension = tail.bytes().take(10).take_while(u8::is_ascii_alphanumeric).count();
+                        for n in 1..=extension.min(tail.len().saturating_sub(1)) {
+                            add(base + n..end);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|r| (std::cmp::Reverse(r.len()), r.start));
+    ranges.dedup();
+    // A single row combination must not use up the budget for longer
+    // joins. Reserve the longest spelling, then favor the path itself over
+    // surrounding prose or a list of independent filenames.
+    let limit = if joined { MAX_JOINED_CANDIDATES } else { MAX_FILE_CANDIDATES };
+    if ranges.len() <= limit { return ranges; }
+    ranges[1..].sort_by_cached_key(|r| {
+        let raw = &text[r.clone()];
+        let path = without_suffix(before_particle(raw).unwrap_or(raw), true);
+        let (first, _) = path.split_once(' ').unwrap_or((path, ""));
+        let preceding = path.rsplit_once(' ').map_or("", |(p, _)| p);
+        let multiple = preceding.split(' ').any(ascii_extension);
+        (!restored.contains(&r.start), multiple, !first.contains(['/', '\\']), !ascii_extension(path))
+    });
+    ranges.truncate(limit);
+    if let Some(range) = matched && !ranges.contains(&range) {
+        ranges.truncate(limit - 1);
+        ranges.push(range);
+    }
+    ranges.sort_unstable_by_key(|r| (std::cmp::Reverse(r.len()), r.start));
+    ranges
+}
+
+/// A standalone filename with coordinates (main.gd:42) also looks like a
+/// custom URI scheme. Disambiguate only for inferred files, keeping the
+/// displayed spelling in mod payloads and real OSC 8 schemes untouched.
+pub fn resolve_candidate(raw: &str, mut resolve: impl FnMut(&str) -> Option<Resolved>) -> Option<Resolved> {
+    if !has_scheme(raw) {
+        return resolve(raw);
+    }
+    let mut file = resolve(&format!("./{raw}"))?;
+    file.raw = raw.to_owned();
+    file.spelling_end = file.spelling_end.checked_sub(2)?;
+    Some(file)
+}
+
 /// The address-shaped word under the pointer, excluding surrounding punctuation.
 pub fn word(text: &str, at: usize) -> Option<Range<usize>> {
     let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '.');
@@ -90,8 +239,9 @@ pub struct Resolved {
     spelling_end: usize,
     remote: bool,
     pub native: Option<Target>,
-    guest: bool,
-    guest_file: Option<PathBuf>,
+    /// A handler can need a guest path, or a file URI spelling that the
+    /// native opener treats as a URL. Verify both during resolution.
+    handler_file: Option<PathBuf>,
 }
 
 /// What a link opens. File paths count only when they exist here; relative
@@ -101,16 +251,17 @@ pub fn resolve(link: &str, cwd: Option<&Path>, remote: bool) -> Resolved {
     if guest && has_scheme(link) {
         return resolve_guest_url(link, crate::wsl::file_link_paths);
     }
-    let (native, spelling, guest_file) = if has_scheme(link) {
+    let (native, spelling, handler_file) = if has_scheme(link) {
         let native = existing_file_url(link, remote)
             .map_or_else(|| Target::Url(link.to_owned()), Target::File);
-        (Some(native), link, None)
+        let handler_file = if remote { None } else { alternate_file_url(link) };
+        (Some(native), link, handler_file)
     } else if let Some((host, path, spelling)) = local_file(link, cwd, guest, remote) {
         (Some(Target::File(host)), spelling, guest.then_some(path))
     } else {
         (None, without_suffix(link, true), None)
     };
-    Resolved { raw: link.to_owned(), spelling_end: spelling.len(), remote, native, guest, guest_file }
+    Resolved { raw: link.to_owned(), spelling_end: spelling.len(), remote, native, handler_file }
 }
 
 fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) -> Option<(PathBuf, PathBuf, &'a str)> {
@@ -209,9 +360,9 @@ fn place(raw: &str, bare: &str) -> Option<(u32, Option<u32>)> {
 
 fn resolve_guest_url(link: &str, paths: impl FnOnce(&Path) -> Result<(PathBuf, PathBuf), String>) -> Resolved {
     let mut resolved = Resolved {
-        raw: link.to_owned(), spelling_end: link.len(), remote: false, native: None, guest: true, guest_file: None,
+        raw: link.to_owned(), spelling_end: link.len(), remote: false, native: None, handler_file: None,
     };
-    if let Some((_, spelling)) = handler_file_uri(link).filter(|(host, _)| host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+    if let Some(spelling) = local_file_uri(link) {
         // Decode before converting. Keep the guest path for mods and use the
         // translated path for Windows. Never let Windows reinterpret a missing guest file.
         if let Some(path) = decode_file_url_path(spelling).filter(|p| p.starts_with('/') && !p.starts_with("//")).map(PathBuf::from)
@@ -219,7 +370,7 @@ fn resolve_guest_url(link: &str, paths: impl FnOnce(&Path) -> Result<(PathBuf, P
             && host.exists()
         {
             resolved.native = Some(Target::File(host));
-            resolved.guest_file = Some(guest);
+            resolved.handler_file = Some(guest);
         }
     } else {
         resolved.native = Some(Target::Url(link.to_owned()));
@@ -285,6 +436,21 @@ fn handler_file_uri(link: &str) -> Option<(&str, &str)> {
     } else {
         ("", rest)
     })
+}
+
+pub fn local_file_uri(link: &str) -> Option<&str> {
+    let (host, spelling) = handler_file_uri(link)?;
+    (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(spelling)
+}
+
+fn alternate_file_url(link: &str) -> Option<PathBuf> {
+    // existing_file_url already checked the canonical forms. File rules
+    // also accept file:/... and case-insensitive schemes and authorities.
+    if link.starts_with("file:///") || link.starts_with("file://localhost/") {
+        return None;
+    }
+    let path = file_url_path(&decode_file_url_path(local_file_uri(link)?)?);
+    (can_verify_handler_path(&path) && path.exists()).then_some(path)
 }
 
 fn decode_file_url_path(path: &str) -> Option<String> {
@@ -364,16 +530,20 @@ pub struct Click {
 }
 
 impl Resolved {
+    pub fn verified_local_file(&self) -> bool {
+        !self.remote && (self.handler_file.is_some() || matches!(self.native, Some(Target::File(_))))
+    }
+
     pub fn click(self, active: &Handlers) -> Option<Click> {
-        let Self { raw, spelling_end, remote, native, guest, guest_file } = self;
+        let Self { raw, spelling_end, remote, native, handler_file } = self;
         let raw = raw.as_str();
         let spelling = &raw[..spelling_end];
         if active.is_empty() {
             return native.map(native_click);
         }
 
-        let is_url = has_scheme(raw);
         let uri = handler_file_uri(raw);
+        let is_url = has_scheme(raw) && (uri.is_some() || !matches!(native, Some(Target::File(_))));
         let decoded = uri.and_then(|(_, path)| decode_file_url_path(path));
         let file_spelling = if let Some((_, path)) = uri {
             Some(decoded.as_deref().unwrap_or(path))
@@ -398,20 +568,13 @@ impl Resolved {
             let link = match rule.kind {
                 Kind::Url => url_link.get_or_insert_with(|| json!({"kind": "url", "raw": raw, "url": raw})),
                 Kind::File => file_link.get_or_insert_with(|| {
-                    let url_file;
                     let path = if remote {
                         None
-                    } else if guest {
-                        // Guest filesystem checks already ran off the UI thread.
-                        guest_file.as_deref()
+                    } else if let Some(path) = handler_file.as_deref() {
+                        Some(path)
                     } else {
                         match &native {
                             Some(Target::File(path)) => Some(path.as_path()),
-                            _ if uri.is_some_and(|(host, _)| host.is_empty() || host.eq_ignore_ascii_case("localhost")) => {
-                                url_file = decoded.as_deref().map(file_url_path)
-                                    .filter(|path| can_verify_handler_path(path) && path.exists());
-                                url_file.as_deref()
-                            }
                             _ => None,
                         }
                     };
@@ -870,6 +1033,130 @@ mod tests {
 
     fn first(text: &str) -> Option<&str> {
         PATTERN.find(text).unwrap().map(|m| m.as_str())
+    }
+
+    fn candidates_at(text: &str, at: usize) -> Vec<&str> {
+        file_candidates(text, at, find(text, at), false, false).into_iter().map(|r| {
+            assert!(r.contains(&at));
+            &text[r]
+        }).collect()
+    }
+
+    #[test]
+    fn spaced_paths_cover_every_character_but_never_the_discarded_text() {
+        for (prefix, file, tail) in [
+            ("참고 ", "/Users/flitto/Code/Games/공방의 잔광/design/plans/01-현행.md:42:7", " 확인해 보세요"),
+            ("", "./공방의 잔광/한글.md#L10-L20", " 확인"),
+            ("• ", "Code/Games/공방의 잔광/design/ui-style-guide.md", " (1권)"),
+            ("open ", "Project C/AGENTS.md", " 확인"),
+            ("주요 문서 목록 ", "Code/Games/공방의 잔광/AGENTS.md", " README.md PLAN.md STATE.md"),
+            ("", "/tmp/공방의 잔광/기획(초안).md:42:7", "을 (1권)"),
+            ("", "/tmp/기획 (최종).md:42:7", "을 (1권)"),
+            ("", "/tmp/기획 (최종)/안내.md", " (1권)"),
+            ("", r"C:\Work\Project (1)\README.md", " (1권)"),
+            ("(", "기획 문서.md", ") (1권)"),
+            ("점-전수진단-및-개선내역.md", "Code/Games/공방의 잔광/design/plans/01-현행.md", " (1권)"),
+            ("", r"C:\Users\test\Project C\한글.md:42", " 확인"),
+            ("", "C:/Users/test/Project C/한글.md:42", " 확인"),
+        ] {
+            let text = format!("{prefix}{file}{tail}");
+            for (at, _) in text.char_indices() {
+                let candidates = candidates_at(&text, at);
+                assert_eq!(candidates.contains(&file), (prefix.len()..prefix.len() + file.len()).contains(&at), "{text} at {at}: {candidates:?}");
+            }
+        }
+        for prose in ["input/output and more", "일반 문장과 입력/출력 확인"] {
+            assert!(candidates_at(prose, 0).is_empty());
+        }
+    }
+
+    #[test]
+    fn normal_dotted_components_do_not_offer_unrelated_path_suffixes() {
+        let plain = "foo.1src/links.rs";
+        let at = plain.find("links").unwrap();
+        assert!(!candidates_at(plain, at).contains(&"src/links.rs"));
+        let recovered = file_candidates(plain, at, find(plain, at), true, false);
+        assert!(recovered.iter().any(|r| &plain[r.clone()] == "src/links.rs"));
+        let plain = "foo.mdSrc/links.rs";
+        assert!(!candidates_at(plain, plain.find("links").unwrap()).contains(&"Src/links.rs"));
+        let pasted = "점-전수진단-및-개선내역.mdCode/Games/공방의 잔광/AGENTS.md";
+        assert!(candidates_at(pasted, pasted.find("Code").unwrap()).contains(&"Code/Games/공방의 잔광/AGENTS.md"));
+    }
+
+    #[test]
+    fn joined_markdown_tail_keeps_both_literal_and_trimmed_spellings() {
+        let path = "Code/Games/공방의 잔광/AGENTS.md";
+        let literal = format!("{path}를");
+        let text = format!("점.md{literal}");
+        for damaged in [false, true] {
+            for (i, _) in literal.char_indices() {
+                let at = "점.md".len() + i;
+                let ranges = file_candidates(&text, at, find(&text, at), damaged, true);
+                assert!(ranges.len() <= MAX_JOINED_CANDIDATES);
+                let names: Vec<_> = ranges.into_iter().map(|r| &text[r]).collect();
+                let original = names.iter().position(|&name| name == literal).expect("literal filename");
+                let trimmed = names.iter().position(|&name| name == path);
+                if i < path.len() {
+                    assert!(trimmed.is_some_and(|index| index > original), "{at}: {names:?}");
+                } else {
+                    assert_eq!(trimmed, None);
+                }
+            }
+        }
+        for text in ["문서.md (1권)", "문서.md (1권).", "문서.md (1권) 확인"] {
+            assert_eq!(candidates_at(text, 0), ["문서.md"]);
+        }
+    }
+
+    #[test]
+    fn particles_follow_only_ascii_extensions_and_coordinates() {
+        for (file, tail) in [
+            ("PLAN.md", "을"), ("README.md", "를"), ("STATE.md", "에"), ("./한글.md", "에서."),
+            ("main.gd:42", "의"), ("src/main.gd:42:7", "에서"), ("./공방의 잔광/메모.md:5-12", "을"),
+            ("src/메모.md#L10-L20", "를"), ("src/메모.0123456789", "로"),
+        ] {
+            let raw = format!("{file}{tail}");
+            let candidates = candidates_at(&raw, 0);
+            assert_eq!(candidates.first(), Some(&raw.as_str()), "{raw}");
+            assert!(candidates.contains(&file), "{raw}: {candidates:?}");
+            assert!(!candidates_at(&raw, file.len()).contains(&file), "{raw}");
+        }
+        for raw in ["./한글파일명", "./한글.파일명", "./공방의 잔광/파일.12345678901을", "./main.gd:abc의"] {
+            assert_eq!(before_particle(raw), None, "{raw}");
+        }
+        let uri = "https://example.org/doc.md를";
+        assert_eq!(candidates_at(uri, 1), [uri]);
+    }
+
+    #[test]
+    fn inferred_file_probes_are_bounded_and_keep_the_original_match() {
+        let text = format!("{}a/b.md {}", "prefix ".repeat(50), "word.md ".repeat(50));
+        let at = text.find("a/b").unwrap();
+        let candidates = candidates_at(&text, at);
+        assert!(candidates.len() <= MAX_FILE_CANDIDATES);
+        assert!(candidates.contains(&"a/b.md"));
+        for uri in ["file:///C:/Users/test/a.md", "FiLe://LOCALHOST/tmp/a.md", "file:/tmp/name"] {
+            assert!(local_file_uri(uri).is_some());
+        }
+        for uri in ["file://server/tmp/a.md", "file://localhost.example/tmp/a.md", "cursor://host/a.md", r"C:\Users\test\a.md"] {
+            assert!(local_file_uri(uri).is_none());
+        }
+    }
+
+    #[test]
+    fn handler_paths_use_the_resolution_snapshot_instead_of_probing_on_click() {
+        let file = std::env::temp_dir().join(format!("herdr-handler-snapshot-{}.md", std::process::id()));
+        let root = if cfg!(windows) { "/" } else { "" };
+        let raw = format!("FiLe://LOCALHOST{root}{}", file.to_string_lossy().replace('\\', "/"));
+        let active = vec![("editor".into(), rules(json!([{"kind":"file", "pattern":"."}])))];
+        let missing = resolve(&raw, None, false);
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(missing.click(&active).unwrap().handlers[0].1["path"], Value::Null);
+        let existing = resolve(&raw, None, false);
+        std::fs::remove_file(&file).unwrap();
+        let click = existing.click(&active).unwrap();
+        assert_eq!(click.handlers[0].1["path"], file.to_str().unwrap());
+        assert_eq!(click.native, Some(Target::Url(raw)));
     }
 
     /// Ghostty's own cases (`src/config/url.zig`).

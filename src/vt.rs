@@ -602,18 +602,25 @@ struct Row {
 /// The text of `rows` and where each character shows. Where a row doesn't
 /// wrap, it loses its trailing blanks and the next row its leading ones, so
 /// a path a program broke across them reads whole.
-fn link_text(rows: &[Row]) -> (String, Vec<Spot>) {
+fn link_text(rows: &[Row], spaces_before: &[usize], local: bool) -> (String, Vec<Spot>) {
     let mut text = String::new();
     let mut spots = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let blank = |s: &Spot| row.text[s.byte..].starts_with(' ');
-        let start = if i > 0 && !rows[i - 1].wraps { row.spots.iter().position(|s| !blank(s)).unwrap_or(row.spots.len()) } else { 0 };
+        let repeated_prefix = local && i == 0 && !row.wraps && row.prefix().is_some()
+            && rows.get(1).is_some_and(|next| next.prefix() == row.prefix());
+        let start = if repeated_prefix || i > 0 && !rows[i - 1].wraps { row.first_word(local) } else { 0 };
         let end = if i + 1 < rows.len() && !row.wraps { row.spots.iter().rposition(|s| !blank(s)).map_or(0, |e| e + 1) } else { row.spots.len() };
         if start >= end {
             continue;
         }
         let from = row.spots[start].byte;
         let to = row.spots.get(end).map_or(row.text.len(), |s| s.byte);
+        if spaces_before.contains(&i) {
+            // A program may replace a path's space with a newline. The
+            // synthesized space has no screen cell of its own.
+            text.push(' ');
+        }
         let base = text.len();
         text.push_str(&row.text[from..to]);
         spots.extend(row.spots[start..end].iter().map(|s| Spot { byte: base + s.byte - from, ..s.clone() }));
@@ -622,13 +629,102 @@ fn link_text(rows: &[Row]) -> (String, Vec<Spot>) {
 }
 
 impl Row {
+    fn prefix(&self) -> Option<(usize, char)> {
+        let trimmed = self.text.trim_start_matches(' ');
+        let marker = trimmed.chars().next()?;
+        (matches!(marker, '>' | '│') && trimmed[marker.len_utf8()..].starts_with(' '))
+            .then_some((self.text.len() - trimmed.len(), marker))
+    }
+
+    fn first_word(&self, local: bool) -> usize {
+        let skip = if local { self.prefix().map_or(0, |(i, c)| i + c.len_utf8()) } else { 0 };
+        self.spots.iter().position(|s| s.byte >= skip && !self.text[s.byte..].starts_with(' ')).unwrap_or(self.spots.len())
+    }
+
+    fn content(&self) -> &str {
+        self.spots.get(self.first_word(true)).map_or("", |s| self.text[s.byte..].trim_end())
+    }
+
+    fn joins(&self, next: &Row, cols: u16, local: bool) -> bool {
+        // A bullet starts a new list entry. An indented continuation of
+        // the previous entry has no bullet of its own.
+        if !self.wraps && next.text.trim_start().starts_with("• ") { return false; }
+        if !local || self.wraps { return self.full(cols); }
+        if let Some(prefix) = next.prefix() {
+            // A repeated gutter must be in the same column. Don't cross a
+            // table separator or join two independent list entries.
+            if self.prefix() != Some(prefix) { return false; }
+            let previous = self.content();
+            let following = next.content();
+            if previous.contains('│') || following.contains('│') || previous.is_empty() || following.is_empty()
+                || following.starts_with('/') || following.starts_with("./") || following.starts_with("~/")
+                || previous.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                return false;
+            }
+        }
+        self.full(cols) || self.word_wrap(next, cols)
+    }
+
+    fn used(&self) -> u16 {
+        self.spots.iter().rev().find(|s| !self.text[s.byte..].starts_with(' ')).map_or(0, |s| s.x + s.width)
+    }
+
     /// Whether the row runs on into the next: the terminal wrapped it, or it
     /// reaches the right edge, where a program breaks a line too long to fit.
     fn full(&self, cols: u16) -> bool {
         // Cells a program may leave blank at the edge of its own width.
         const EDGE: u16 = 4;
-        self.wraps || self.spots.iter().rev().find(|s| !self.text[s.byte..].starts_with(' ')).is_some_and(|s| s.x + s.width + EDGE >= cols)
+        let used = self.used();
+        self.wraps || used > 0 && used.saturating_add(EDGE) >= cols
     }
+
+    /// A program wrapping at a space can leave more than EDGE cells free.
+    /// Count display cells (including wide characters), excluding indentation.
+    fn word_wrap(&self, next: &Row, cols: u16) -> bool {
+        let first = next.first_word(true);
+        let width: u16 = next.spots[first..].iter().take_while(|s| !next.text[s.byte..].starts_with(' ')).map(|s| s.width).sum();
+        let gutter = if next.prefix().is_some() {
+            self.spots.get(self.first_word(true)).map_or(0, |s| s.x)
+        } else { 0 };
+        let used = self.used().saturating_sub(gutter);
+        used > 0 && width > 0 && u32::from(used) + 1 + u32::from(width) > u32::from(cols)
+    }
+}
+
+/// A short row can only be a word wrap. At the edge either kind of
+/// break is possible. For up to three ambiguous breaks try every combination,
+/// preferring to keep slashes attached. Bound the work on longer paragraphs.
+fn join_spaces(rows: &[Row], cols: u16) -> Vec<Vec<usize>> {
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    for (i, pair) in rows.windows(2).enumerate() {
+        if !pair[0].wraps && pair[0].word_wrap(&pair[1], cols) {
+            if pair[0].full(cols) { optional.push(i + 1); } else { required.push(i + 1); }
+        }
+    }
+    if optional.is_empty() { return vec![required]; }
+    // At most BROKEN rows on either side. Soft wraps never need a bit.
+    let all = (1usize << optional.len()) - 1;
+    let mut masks: Vec<usize> = if optional.len() <= 3 {
+        (0..=all).collect()
+    } else {
+        std::iter::once(0).chain((0..optional.len()).map(|bit| 1 << bit)).chain([all]).collect()
+    };
+    let mut slashes = 0;
+    for (bit, &i) in optional.iter().enumerate() {
+        if rows[i - 1].text.trim_end().ends_with(['/', '\\']) || rows[i].content().starts_with(['/', '\\']) {
+            slashes |= 1 << bit;
+        }
+    }
+    masks.sort_by_key(|mask| (mask & slashes).count_ones());
+    masks.into_iter().map(|mask| {
+        let mut spaces = required.clone();
+        for (bit, &i) in optional.iter().enumerate() {
+            if mask & (1 << bit) != 0 { spaces.push(i); }
+        }
+        spaces
+    }).collect()
 }
 
 /// The run of text without whitespace at byte `at`; empty on whitespace.
@@ -643,6 +739,8 @@ fn word_range(text: &str, at: usize) -> std::ops::Range<usize> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkScan {
+    /// Return None to try the visible label before the program's destination.
+    Marked,
     Plain,
     Joined,
     Unresolved,
@@ -1335,7 +1433,13 @@ impl Vt {
     /// new lines themselves. `find` is told when its text holds lines joined; a
     /// link found there wins when it's longer. A matched unresolved path is
     /// considered only after those normal link and peek decisions.
-    pub fn link_at(&self, col: u16, row: u16, mut find: impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
+    #[cfg(test)]
+    pub fn link_at(&self, col: u16, row: u16, find: impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
+        self.link_at_with(col, row, true, || false, find)
+    }
+
+    pub fn link_at_with(&self, col: u16, row: u16, local: bool, exhausted: impl Fn() -> bool,
+        mut find: impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
         if col >= self.cols || row >= self.rows {
             return None;
         }
@@ -1360,62 +1464,93 @@ impl Vt {
             last += 1;
         }
         let mut rows: Vec<Row> = (first..=last).map_while(|y| self.link_row(y)).collect();
-        let (text, spots) = link_text(&rows);
+        let (text, spots) = link_text(&rows, &[], local);
         let at = spots.iter().position(|s| s.y == hovered && s.x <= col && col < s.x + s.width)?;
+        let marked = if let Some(uri) = &spots[at].uri {
+            let same = |s: &Spot| s.uri.as_ref() == Some(uri);
+            let start = spots[..at].iter().rposition(|s| !same(s)).map_or(0, |i| i + 1);
+            let end = spots[at..].iter().position(|s| !same(s)).map_or(spots.len(), |i| at + i);
+            let marked = self.link_hit(uri, spots[start..end].iter(), top);
+            if find(uri, 0, LinkScan::Marked).is_some() {
+                return Some(marked);
+            }
+            Some(marked)
+        } else {
+            None
+        };
         let hit = self.link_in(&text, &spots, top, at, &mut find, LinkScan::Plain);
-        if spots[at].uri.is_some() {
-            return hit;
-        }
 
-        // Lines a program broke itself, joined: only across rows that reach
-        // the right edge, and only where the hovered word runs into one.
+        // A path can run across a break even when the hovered word does
+        // not. Keep the word-only shortcut for ordinary prose.
         const BROKEN: u32 = 4;
         let word = word_range(&text, spots[at].byte);
+        let path = local && text.contains(['/', '\\', '.']);
         let mut above = Vec::new();
-        if text[..word.start].trim().is_empty() {
+        if path || text[..word.start].trim().is_empty() {
             for y in (first.saturating_sub(BROKEN)..first).rev() {
-                match self.link_row(y) {
-                    Some(row) if row.full(self.cols) => above.push(row),
-                    _ => break,
+                let Some(row) = self.link_row(y) else { break };
+                let next = above.last().unwrap_or(&rows[0]);
+                if !row.joins(next, self.cols, local) {
+                    break;
                 }
+                above.push(row);
             }
         }
         let mut below = Vec::new();
-        if text[word.end..].trim().is_empty() && rows.last().is_some_and(|row| row.full(self.cols)) {
+        if path || text[word.end..].trim().is_empty() {
             for y in last + 1..=last + BROKEN {
                 let Some(row) = self.link_row(y) else { break };
-                let full = row.full(self.cols);
-                below.push(row);
-                if !full {
+                let prev = below.last().unwrap_or(rows.last()?);
+                if !prev.joins(&row, self.cols, local) {
                     break;
                 }
+                below.push(row);
             }
         }
         let (group, up_most, down_most) = (rows.len(), above.len(), below.len());
         rows.splice(0..0, above.into_iter().rev());
         rows.extend(below);
         // Fewest rows first; the longest link wins, so a break next to a
-        // slash doesn't stop at the folder before it. A join that leaves the
-        // hovered word as it was can't find anything new.
-        let mut tried = vec![text[word].to_owned()];
+        // slash doesn't stop at the folder before it.
+        let context = |text: &str, at, spaced: bool| {
+            if local && (text.contains(['/', '\\']) || spaced && text.contains('.')) {
+                text.trim().to_owned()
+            } else {
+                text[word_range(text, at)].to_owned()
+            }
+        };
+        let mut tried = vec![context(&text, spots[at].byte, false)];
         let mut best: Option<(LinkHit, String, Vec<Spot>, usize)> = None;
         // Whether `find` last saw the link we'd return: it may keep what it saw.
         let mut fresh = true;
-        for joined in 1..=up_most + down_most {
+        'joins: for joined in 1..=up_most + down_most {
             for up in joined.saturating_sub(down_most)..=joined.min(up_most) {
+                if exhausted() { break 'joins; }
                 let start = up_most - up;
-                let (text, spots) = link_text(&rows[start..start + group + joined]);
-                let Some(at) = spots.iter().position(|s| s.y == hovered && s.x <= col && col < s.x + s.width) else { continue };
-                let word = &text[word_range(&text, spots[at].byte)];
-                if tried.iter().any(|t| t == word) {
-                    continue;
-                }
-                tried.push(word.to_owned());
-                let Some(found) = self.link_in(&text, &spots, top, at, &mut find, LinkScan::Joined) else { continue };
-                let longest = best.as_ref().map(|b| &b.0).or(hit.as_ref()).map_or(0, |h| h.target.len());
-                fresh = found.target.len() > longest;
-                if fresh {
-                    best = Some((found, text, spots, at));
+                let part = &rows[start..start + group + joined];
+                // A directory entry followed by another quoted or tabular
+                // entry must not displace a verified standalone hit. Still
+                // enumerate the same candidates while collecting a WSL query.
+                let separate = local && hit.is_some() && part.windows(2).any(|p| {
+                    !p[0].wraps && p[0].prefix().is_some() && p[0].prefix() == p[1].prefix()
+                        && p[0].content().ends_with(['/', '\\'])
+                });
+                let choices = if local { join_spaces(part, self.cols) } else { vec![Vec::new()] };
+                for spaces in choices {
+                    if exhausted() { break 'joins; }
+                    let (text, spots) = link_text(part, &spaces, local);
+                    let Some(at) = spots.iter().position(|s| s.y == hovered && s.x <= col && col < s.x + s.width) else { continue };
+                    let key = context(&text, spots[at].byte, !spaces.is_empty());
+                    if tried.contains(&key) {
+                        continue;
+                    }
+                    tried.push(key);
+                    let Some(found) = self.link_in(&text, &spots, top, at, &mut find, LinkScan::Joined) else { continue };
+                    let longest = best.as_ref().map(|b| &b.0).or(hit.as_ref()).map_or(0, |h| h.target.len());
+                    fresh = !separate && found.target.len() > longest;
+                    if fresh {
+                        best = Some((found, text, spots, at));
+                    }
                 }
             }
         }
@@ -1424,7 +1559,7 @@ impl Vt {
             Some((_, text, spots, at)) => self.link_in(&text, &spots, top, at, &mut find, LinkScan::Joined),
             None if fresh => hit,
             None => self.link_in(&text, &spots, top, at, &mut find, LinkScan::Plain),
-        }.or_else(|| self.link_in(&text, &spots, top, at, &mut find, LinkScan::Unresolved))
+        }.or_else(|| self.link_in(&text, &spots, top, at, &mut find, LinkScan::Unresolved)).or(marked)
     }
 
     /// Whether the terminal wrapped screen row `y` onto the next.
@@ -1498,18 +1633,29 @@ impl Vt {
 
     /// The link `find` sees in `text` at spot `at`.
     fn link_in(&self, text: &str, spots: &[Spot], top: u32, at: usize, find: &mut impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>, scan: LinkScan) -> Option<LinkHit> {
-        let (target, chosen): (String, Vec<&Spot>) = match spots[at].uri.clone() {
-            Some(uri) => {
-                let same = |s: &&Spot| s.uri.as_deref() == Some(uri.as_str());
-                let start = spots[..at].iter().rposition(|s| !same(&s)).map_or(0, |i| i + 1);
-                let end = spots[at..].iter().position(|s| !same(&s)).map_or(spots.len(), |i| at + i);
-                (uri, spots[start..end].iter().collect())
-            }
-            None => {
-                let range = find(text, spots[at].byte, scan)?;
-                (text[range.clone()].to_owned(), spots.iter().filter(|s| range.contains(&s.byte)).collect())
-            }
-        };
+        // A truncated OSC 8 may leave the end of its label unmarked. From
+        // either side of that boundary allow the same damaged label, never
+        // the destination or cells of an adjacent, unrelated mark.
+        let uri = spots[at].uri.as_deref().or_else(|| {
+            let word = word_range(text, spots[at].byte);
+            let left = spots[..at].iter().rev().take_while(|s| word.contains(&s.byte)).find_map(|s| s.uri.as_deref());
+            let right = spots[at..].iter().take_while(|s| word.contains(&s.byte)).find_map(|s| s.uri.as_deref());
+            [left, right].into_iter().flatten().find(|uri| uri.contains('\u{fffd}') && crate::links::local_file_uri(uri).is_some())
+        });
+        let foreign = |s: &Spot| s.uri.is_some() && s.uri.as_deref() != uri;
+        let mut visible = 0..text.len();
+        if let Some(i) = spots[..at].iter().rposition(foreign) {
+            visible.start = spots[i + 1].byte;
+        }
+        if let Some(s) = spots[at..].iter().find(|s| foreign(s)) {
+            visible.end = s.byte;
+        }
+        let range = find(&text[visible.clone()], spots[at].byte - visible.start, scan)?;
+        let range = visible.start + range.start..visible.start + range.end;
+        Some(self.link_hit(&text[range.clone()], spots.iter().filter(|s| range.contains(&s.byte)), top))
+    }
+
+    fn link_hit<'a>(&self, target: &str, chosen: impl Iterator<Item = &'a Spot>, top: u32) -> LinkHit {
         let mut spans = Spans::new();
         for s in chosen {
             let Some(vy) = s.y.checked_sub(top).filter(|vy| *vy < self.rows as u32) else { continue };
@@ -1519,7 +1665,7 @@ impl Vt {
                 _ => spans.push((vy as u16, s.x, end)),
             }
         }
-        Some(LinkHit { target, spans })
+        LinkHit { target: target.to_owned(), spans }
     }
 
     pub fn clear_selection(&mut self) {
@@ -3273,6 +3419,176 @@ mod tests {
         let mut calls = Vec::new();
         assert_eq!(vt.link_at(6, 1, |_: &str, _, scan| { calls.push(scan); None }), None);
         assert_eq!(calls, [LinkScan::Plain, LinkScan::Unresolved]);
+    }
+
+    #[test]
+    fn word_wrap_restores_one_space_without_highlighting_indentation() {
+        let mut vt = Vt::new(43, 4);
+        vt.write("/Users/flitto/Code/Games/공방의\r\n  잔광/.hc-runs/x/report.md 확인".as_bytes());
+        let path = "/Users/flitto/Code/Games/공방의 잔광/.hc-runs/x/report.md";
+        let whole = |text: &str, at: usize, scan| {
+            let start = text.find(path)?;
+            let range = start..start + path.len();
+            (scan == LinkScan::Joined && range.contains(&at)).then_some(range)
+        };
+        for (x, y) in [(3, 0), (30, 0), (2, 1), (3, 1), (20, 1)] {
+            let hit = vt.link_at(x, y, whole).unwrap();
+            assert_eq!(hit.target, path);
+            assert_eq!(hit.spans, [(0, 0, 30), (1, 2, 5 + "/.hc-runs/x/report.md".len() as u16)]);
+        }
+        assert_eq!(vt.link_at(1, 1, whole), None);
+        assert_eq!(vt.link_at(32, 0, whole), None);
+    }
+
+    #[test]
+    fn word_wrap_counts_wide_cells_and_only_the_next_word() {
+        for (width, expected) in [(14, true), (15, false)] {
+            let mut vt = Vt::new(width, 3);
+            vt.write("/공방의\r\n  잔광.md 뒤".as_bytes());
+            let mut joined = false;
+            vt.link_at(1, 0, |_, _, scan| {
+                joined |= scan == LinkScan::Joined;
+                None
+            });
+            // 7 cells, a space, then 7 cells, ignoring indentation and prose.
+            assert_eq!(joined, expected);
+        }
+    }
+
+    #[test]
+    fn a_word_wrap_and_a_hard_break_can_share_one_path() {
+        let mut vt = Vt::new(24, 5);
+        vt.write("/tmp/Code/Games/공방의\r\n  잔광/design/plans/02\r\n  -아트-시안.md".as_bytes());
+        let path = "/tmp/Code/Games/공방의 잔광/design/plans/02-아트-시안.md";
+        for (x, y) in [(1, 0), (2, 1), (6, 2)] {
+            let hit = vt.link_at(x, y, |text, at, scan| {
+                let range = crate::links::find(text, at)?;
+                (scan == LinkScan::Joined && &text[range.clone()] == path).then_some(range)
+            }).unwrap();
+            assert_eq!(hit.target, path);
+            assert_eq!(hit.spans.len(), 3);
+        }
+    }
+
+    #[test]
+    fn three_ambiguous_breaks_can_restore_spaces_around_a_glued_slash() {
+        let mut vt = Vt::new(12, 5);
+        vt.write("/tmp/공방의\r\n잔광/design\r\n/plans/기획\r\n문서.md".as_bytes());
+        let path = "/tmp/공방의 잔광/design/plans/기획 문서.md";
+        for row in 0..4 {
+            let hit = vt.link_at(2, row, |text, at, scan| {
+                let range = crate::links::find(text, at)?;
+                (scan == LinkScan::Joined && &text[range.clone()] == path).then_some(range)
+            }).unwrap();
+            assert_eq!(hit.target, path);
+            assert_eq!(hit.spans, [(0, 0, 10), (1, 0, 10), (2, 0, 10), (3, 0, 6)]);
+        }
+    }
+
+    #[test]
+    fn repeated_gutters_keep_content_coordinates_and_separate_independent_entries() {
+        for prefix in ["> ", "│ "] {
+            let mut vt = Vt::new(20, 4);
+            vt.write(format!("{prefix}/tmp/공방의\r\n{prefix}잔광/AGENTS.md").as_bytes());
+            for row in 0..2 {
+                let hit = vt.link_at(5, row, |text, at, scan| {
+                    if scan == LinkScan::Joined { assert_eq!(text.trim(), "/tmp/공방의 잔광/AGENTS.md"); }
+                    let range = crate::links::find(text, at)?;
+                    (scan == LinkScan::Joined && &text[range.clone()] == "/tmp/공방의 잔광/AGENTS.md").then_some(range)
+                }).unwrap();
+                assert_eq!(hit.spans, [(0, 2, 12), (1, 2, 15)], "{prefix}");
+            }
+        }
+        for text in [
+            "• /tmp/공방의\r\n• 잔광/AGENTS.md",
+            "• /tmp/firstfile.md\r\n• second/notes.md",
+            "• /tmp/공방의\r\n• /tmp/AGENTS.md",
+            "│ /tmp/공방의\r\n   │ 잔광/AGENTS.md",
+            "│ /tmp/공방의 │ xxx\r\n│ abc │ 잔광/one.md",
+        ] {
+            let mut vt = Vt::new(20, 4);
+            vt.write(text.as_bytes());
+            for row in 0..2 {
+                vt.link_at(5, row, |_, _, scan| {
+                    assert_ne!(scan, LinkScan::Joined, "{text}");
+                    None
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_bullet_can_have_an_indented_continuation_but_not_another_bullet() {
+        let mut vt = Vt::new(26, 4);
+        vt.write("• Code/Games/공방의\r\n  잔광/AGENTS.md".as_bytes());
+        let path = "Code/Games/공방의 잔광/AGENTS.md";
+        for row in 0..2 {
+            let hit = vt.link_at(5, row, |text, at, scan| {
+                let start = text.find(path)?;
+                let range = start..start + path.len();
+                (scan == LinkScan::Joined && range.contains(&at)).then_some(range)
+            }).unwrap();
+            assert_eq!(hit.spans, [(0, 2, 18), (1, 2, 15)]);
+        }
+    }
+
+    #[test]
+    fn a_spaced_filename_without_slashes_has_distinct_join_context() {
+        let mut vt = Vt::new(10, 3);
+        vt.write("기획\r\n문서.md".as_bytes());
+        for row in 0..2 {
+            let hit = vt.link_at(1, row, |text, at, _| {
+                let name = text.trim_end();
+                (matches!(name, "기획 문서.md" | "문서.md") && at < name.len()).then_some(0..name.len())
+            }).unwrap();
+            assert_eq!(hit.target, "기획 문서.md");
+            assert_eq!(hit.spans, [(0, 0, 3), (1, 0, 6)]);
+        }
+    }
+
+    #[test]
+    fn exhausted_probe_budget_stops_generating_joined_scans() {
+        let mut vt = Vt::new(12, 10);
+        vt.write(["/tmp/a-01.md"; 9].join("\r\n").as_bytes());
+        let joined = std::cell::Cell::new(0);
+        vt.link_at_with(5, 4, true, || joined.get() >= 2, |_, _, scan| {
+            if scan == LinkScan::Joined { joined.set(joined.get() + 1); }
+            None
+        });
+        assert_eq!(joined.get(), 2);
+    }
+
+    #[test]
+    fn hard_break_after_a_spaced_path_is_visible_from_its_first_word() {
+        let mut vt = Vt::new(55, 4);
+        vt.write("• Code/Games/공방의 잔광/design/plans/02-아트디렉팅-및-\r\n스테이지-확장기획.md".as_bytes());
+        let path = "Code/Games/공방의 잔광/design/plans/02-아트디렉팅-및-스테이지-확장기획.md";
+        for (x, y) in [(3, 0), (14, 0), (20, 0), (4, 1)] {
+            let hit = vt.link_at(x, y, |text, at, scan| {
+                let start = text.find(path)?;
+                let range = start..start + path.len();
+                (scan == LinkScan::Joined && range.contains(&at)).then_some(range)
+            }).unwrap();
+            assert_eq!(hit.target, path);
+            assert_eq!(hit.spans.len(), 2);
+            assert_eq!(hit.spans[0].1, 2);
+        }
+    }
+
+    #[test]
+    fn declining_a_marked_destination_scans_plain_and_joined_label_text() {
+        let mut vt = Vt::new(20, 4);
+        vt.write(b"\x1b]8;;file:///gone\x1b\\  see /tmp/abc/de\r\n  fg/x.png\x1b]8;;\x1b\\");
+        let mut scans = Vec::new();
+        let hit = vt.link_at(8, 0, |text, at, scan| {
+            scans.push(scan);
+            if scan != LinkScan::Joined { return None; }
+            let range = crate::links::find(text, at)?;
+            (&text[range.clone()] == "/tmp/abc/defg/x.png").then_some(range)
+        }).unwrap();
+        assert_eq!(hit.target, "/tmp/abc/defg/x.png");
+        assert_eq!(hit.spans, [(0, 6, 16), (1, 2, 9)]);
+        assert!(scans.starts_with(&[LinkScan::Marked, LinkScan::Plain, LinkScan::Joined]));
     }
 
     fn found(text: &str, at: usize, _: LinkScan) -> Option<std::ops::Range<usize>> {

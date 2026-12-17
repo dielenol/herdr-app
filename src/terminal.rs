@@ -67,15 +67,34 @@ enum LinkTarget {
     Terminal(String),
 }
 
+// One hover can scan the original row, several joins and an OSC 8 label.
+// Bound the whole query, including the background WSL work.
+const MAX_LINK_PATHS: usize = 32;
+
 #[derive(Clone, Debug, PartialEq)]
 struct LinkQuery {
     cwd: Option<PathBuf>,
     paths: Vec<String>,
+    /// An OSC 8 target, if present, is always the first probe. The
+    /// remaining paths are only needed if that target cannot be verified.
+    marked: bool,
 }
 
 impl LinkQuery {
     fn resolve(&self, current: impl Fn() -> bool) -> HashMap<String, links::Resolved> {
-        self.paths.iter().take_while(|_| current()).map(|path| (path.clone(), links::resolve(path, self.cwd.as_deref(), false))).collect()
+        self.resolve_with(current, |path| links::resolve(path, self.cwd.as_deref(), false))
+    }
+
+    fn resolve_with(&self, current: impl Fn() -> bool, mut resolve: impl FnMut(&str) -> links::Resolved) -> HashMap<String, links::Resolved> {
+        let mut results = HashMap::new();
+        for (i, path) in self.paths.iter().enumerate() {
+            if !current() { break; }
+            let link = resolve(path);
+            let verified_mark = self.marked && i == 0 && link.verified_local_file();
+            results.insert(path.clone(), link);
+            if verified_mark { break; }
+        }
+        results
     }
 }
 
@@ -1373,12 +1392,13 @@ impl TerminalView {
     }
 
     fn link_query(&self, pos: Point<Pixels>) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
-        let mut paths = Vec::new();
-        let terminal = self.link_at_with(pos, |path| {
-            if !paths.iter().any(|p| p == path) { paths.push(path.to_owned()); }
+        let mut query = LinkQuery { cwd: self.cwd.clone(), paths: Vec::new(), marked: false };
+        let terminal = self.scan_links(pos, |path, scan| {
+            query.marked |= scan == vt::LinkScan::Marked;
+            query.paths.push(path.to_owned());
             None
         });
-        (terminal, LinkQuery { cwd: self.cwd.clone(), paths })
+        (terminal, query)
     }
 
     /// WSL filesystem checks spawn processes; render only collects candidates and
@@ -1430,6 +1450,10 @@ impl TerminalView {
             }
             return false;
         }
+        self.click_guest_link(pos, cx)
+    }
+
+    fn click_guest_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let (terminal, query) = self.link_query(pos);
         self.link_click_resolver = None;
         if query.paths.is_empty() {
@@ -1480,6 +1504,10 @@ impl TerminalView {
     /// `resolve` means the candidate has not been checked yet; a resolved
     /// candidate without a native opener may still have a mod handler.
     fn link_at_with(&self, pos: Point<Pixels>, mut resolve: impl FnMut(&str) -> Option<links::Resolved>) -> Option<(LinkTarget, vt::Spans)> {
+        self.scan_links(pos, |path, _| resolve(path))
+    }
+
+    fn scan_links(&self, pos: Point<Pixels>, mut resolve: impl FnMut(&str, vt::LinkScan) -> Option<links::Resolved>) -> Option<(LinkTarget, vt::Spans)> {
         let g = self.grid.borrow();
         let (x, y) = local(&g, pos);
         let (mut col, row) = ((x / f32::from(g.cell.width)) as u16, (y / f32::from(g.cell.height)) as u16);
@@ -1492,36 +1520,76 @@ impl TerminalView {
             col = logical as u16;
         }
         let active = self.link_handlers.borrow();
+        // The VT may replay the winning scan. Reuse both pending and resolved
+        // probes so collecting a query and applying its results agree.
+        let mut checked: HashMap<String, Option<links::Resolved>> = HashMap::new();
+        let exhausted = Cell::new(false);
+        let mut probe = |path: &str, scan| {
+            if let Some(result) = checked.get(path) {
+                return result.clone();
+            }
+            if checked.len() >= MAX_LINK_PATHS { return None; }
+            let result = resolve(path, scan);
+            checked.insert(path.to_owned(), result.clone());
+            exhausted.set(checked.len() == MAX_LINK_PATHS);
+            result
+        };
+        let remote = self.address.contains('/');
         let mut target = None;
+        let mut recovering = false;
+        let mut damaged_mark = false;
         use vt::LinkScan;
-        let hit = g.vt.link_at(col, row, |text, at, scan| {
-            if scan == LinkScan::Unresolved && active.is_empty() {
+        let hit = g.vt.link_at_with(col, row, !remote, || exhausted.get(), |text, at, scan| {
+            if scan == LinkScan::Marked {
+                let link = probe(text, scan);
+                recovering = !remote && links::local_file_uri(text).is_some()
+                    && !link.as_ref().is_some_and(links::Resolved::verified_local_file);
+                damaged_mark = recovering && text.contains('\u{fffd}');
+                // A missing, intact URI can still have a mod handler. Never
+                // hand a truncated URI to the system if its label fails too.
+                if !damaged_mark {
+                    target = link.and_then(|l| l.click(&active)).map(LinkTarget::External);
+                }
+                return (!recovering).then_some(0..text.len());
+            }
+            if scan == LinkScan::Unresolved && (active.is_empty() || recovering) {
                 return None;
             }
-            if let Some(range) = links::find(text, at)
-                && let Some(link) = resolve(&text[range.clone()])
-            {
+            let matched = links::find(text, at);
+            let candidates = if remote || scan == LinkScan::Unresolved {
+                matched.clone().into_iter().collect()
+            } else {
+                links::file_candidates(text, at, matched.clone(), damaged_mark, scan == LinkScan::Joined)
+            };
+            // Consume the same ordered budget on every pass. A hit can
+            // decide this scan but cannot release slots to a later join.
+            let mut chosen = None;
+            for range in candidates {
+                let raw = &text[range.clone()];
+                let original = matched.as_ref() == Some(&range);
+                let link = if original { probe(raw, scan) } else { links::resolve_candidate(raw, |path| probe(path, scan)) };
+                let Some(link) = link else { continue };
+                if chosen.is_some() { continue; }
                 let eligible = match scan {
-                    LinkScan::Plain => link.native.is_some(),
-                    LinkScan::Joined => matches!(link.native, Some(links::Target::File(_))),
-                    LinkScan::Unresolved => link.native.is_none(),
+                    LinkScan::Plain if original && !recovering => link.native.is_some(),
+                    LinkScan::Plain | LinkScan::Joined => matches!(link.native, Some(links::Target::File(_))),
+                    LinkScan::Unresolved => link.native.is_none() && (remote || !links::trailing_text(raw, at - range.start)),
+                    LinkScan::Marked => unreachable!(),
                 };
-                if eligible {
-                    target = Some(LinkTarget::External(link.click(&active)?));
-                    return Some(range);
+                if eligible && let Some(click) = link.click(&active) {
+                    target = Some(LinkTarget::External(click));
+                    chosen = Some(range);
                 }
             }
-            if scan != LinkScan::Plain {
-                return None;
+            if chosen.is_some() || scan != LinkScan::Plain || recovering {
+                return chosen;
             }
             let range = links::word(text, at)?;
             let address = crate::mods::terminal_address(&text[range.clone()], &self.address)?;
             target = Some(LinkTarget::Terminal(address));
             Some(range)
         })?;
-        // OSC 8 bypasses text detection. The URI is already the full destination.
-        let target = target.or_else(|| resolve(&hit.target)?.click(&active).map(LinkTarget::External))?;
-        Some((target, hit.spans))
+        Some((target?, hit.spans))
     }
 
     /// Starts a mouse selection. With `extend` (a single Shift+click) and a selection on
@@ -3866,6 +3934,500 @@ mod tests {
         std::fs::remove_dir_all(cwd).unwrap();
     }
 
+    /// Compare a direct lookup with WSL's collect, resolve, replay sequence.
+    fn file_hit(view: &super::TerminalView, col: u16, row: u16) -> Option<(crate::links::Click, crate::vt::Spans)> {
+        use gpui::{point, px};
+        let pos = point(px(9.0 * f32::from(col) + 1.0), px(18.0 * f32::from(row) + 1.0));
+        let remote = view.address.contains('/');
+        let mut probes = Vec::new();
+        let direct = view.link_at_with(pos, |path| {
+            probes.push(path.to_owned());
+            Some(crate::links::resolve(path, view.cwd.as_deref(), remote))
+        });
+        if !remote {
+            let (pending, query) = view.link_query(pos);
+            assert!(pending.is_none());
+            assert!(query.paths.len() <= super::MAX_LINK_PATHS);
+            let mut background = Vec::new();
+            let resolved = query.resolve_with(|| true, |path| {
+                background.push(path.to_owned());
+                crate::links::resolve(path, query.cwd.as_deref(), false)
+            });
+            let verified_mark = query.marked && resolved[&query.paths[0]].verified_local_file();
+            if verified_mark {
+                assert_eq!(probes, query.paths[..1], "verified marks never probe their label");
+            } else {
+                assert_eq!(probes, query.paths);
+            }
+            assert_eq!(background, probes);
+            probes.clear();
+            assert_eq!(direct, view.link_at_with(pos, |path| {
+                probes.push(path.to_owned());
+                resolved.get(path).cloned()
+            }), "{query:?}");
+            assert_eq!(background, probes);
+        }
+        direct.map(|(link, spans)| match link {
+            super::LinkTarget::External(click) => (click, spans),
+            other => panic!("unexpected peek: {other:?}"),
+        })
+    }
+
+    #[gpui::test]
+    fn file_links_discard_prose_and_particles_after_verification(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-spaced-links-{}", std::process::id()));
+        let file = "Code/Games/공방의 잔광/design/ui-style-guide.md";
+        for raw in [file, "잔광/design/ui-style-guide.md", "Project C/AGENTS.md", "PLAN.md", "main.gd", "README.md", "README.md를"] {
+            let path = cwd.join(raw);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (120, 10), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+            view.link_handlers.borrow_mut().push(("viewer".into(), rules.into()));
+            let text = format!(
+                "./{file}:42:7 확인해 보세요\r\n{file} (1권)\r\nProject C/AGENTS.md 확인\r\n점-전수진단-및-개선내역.md{file}\r\n\
+                 PLAN.md을\r\nmain.gd:42의\r\nREADME.md를\r\ninput/output and more\r\nMissing C/NOTES.md"
+            );
+            view.grid.borrow_mut().vt.write(text.as_bytes());
+            let (click, spans) = file_hit(view, 4, 0).unwrap();
+            assert_eq!(click.native, Some(Target::File(cwd.join(file))));
+            assert_eq!(click.handlers[0].1["raw"], format!("./{file}:42:7"));
+            assert_eq!(click.handlers[0].1["line"], 42);
+            assert_eq!(click.handlers[0].1["column"], 7);
+            assert!(file_hit(view, spans[0].2 + 2, 0).is_none(), "trailing prose");
+            for (x, y) in [(1, 1), (14, 1), (17, 1), (20, 1), (37, 1), (28, 3), (53, 3)] {
+                let (click, _) = file_hit(view, x, y).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join(file))), "{x}, {y}");
+                assert_eq!(click.handlers[0].1["raw"], file);
+            }
+            for x in [0, 7, 8, 14] {
+                assert_eq!(file_hit(view, x, 2).unwrap().0.native, Some(Target::File(cwd.join("Project C/AGENTS.md"))));
+            }
+            assert_eq!(file_hit(view, 3, 4).unwrap().0.native, Some(Target::File(cwd.join("PLAN.md"))));
+            assert!(file_hit(view, 7, 4).is_none());
+            let (click, spans) = file_hit(view, 9, 5).unwrap();
+            assert_eq!(click.native, Some(Target::File(cwd.join("main.gd"))));
+            assert_eq!(click.handlers[0].1["raw"], "main.gd:42");
+            assert_eq!(click.handlers[0].1["line"], 42);
+            assert_eq!(spans, [(5, 0, 9)]);
+            assert!(file_hit(view, 10, 5).is_none());
+            for x in [0, 10] {
+                assert_eq!(file_hit(view, x, 6).unwrap().0.native, Some(Target::File(cwd.join("README.md를"))));
+            }
+            assert!(file_hit(view, 1, 7).is_none());
+            assert!(file_hit(view, 2, 8).is_none(), "no speculative path for a mod");
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn only_unverified_local_file_marks_fall_back_to_verified_label_files(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-marked-links-{}", std::process::id()));
+        let path = "Code/Games/공방의 잔광/design/ui-style-guide.md";
+        std::fs::create_dir_all(cwd.join(path).parent().unwrap()).unwrap();
+        std::fs::write(cwd.join(path), "").unwrap();
+        std::fs::write(cwd.join("other.md"), "").unwrap();
+        std::fs::write(cwd.join("한 글.md"), "").unwrap();
+        std::fs::write(cwd.join("AGENTS.md"), "").unwrap();
+        std::fs::create_dir_all(cwd.join("defaults")).unwrap();
+        std::fs::write(cwd.join("defaults/AGENTS.md"), "").unwrap();
+        for name in ["src", "Src"] {
+            std::fs::create_dir_all(cwd.join(name)).unwrap();
+            std::fs::write(cwd.join(name).join("links.rs"), "").unwrap();
+        }
+        let root = if cfg!(windows) { "/" } else { "" };
+        let base = format!("file://{root}{}", cwd.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+        let broken = format!("{base}/01-어색한\u{fffd}");
+        let missing = format!("{base}/missing.md");
+        let good = format!("{base}/other.md");
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (36, 4), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let mark = |uri: &str, label: &str| {
+                view.grid.borrow_mut().vt.write(format!("\x1b[H\x1b[2J\x1b]8;;{uri}\x1b\\{label}\x1b]8;;\x1b\\").as_bytes());
+            };
+            let label = "Code/Games/공방의\r\n  잔광/design/ui-style-guide.md";
+            for uri in [&broken, &missing, &missing.replace("file://", "file://localhost")] {
+                mark(uri, label);
+                for (x, y) in [(1, 0), (5, 1)] {
+                    let (click, spans) = file_hit(view, x, y).unwrap();
+                    assert_eq!(click.native, Some(Target::File(cwd.join(path))), "{uri}");
+                    assert_eq!(spans.len(), 2);
+                }
+                mark(uri, "./other.md");
+                assert_eq!(file_hit(view, 2, 0).unwrap().0.native, Some(Target::File(cwd.join("other.md"))));
+            }
+            mark(&broken, "no file here");
+            assert!(file_hit(view, 3, 0).is_none());
+            mark(&missing, "no file here");
+            assert_eq!(file_hit(view, 3, 0).unwrap().0.native, Some(Target::Url(missing.clone())));
+            mark(&good, label);
+            assert_eq!(file_hit(view, 3, 0).unwrap().0.native, Some(Target::File(cwd.join("other.md"))));
+            // A pending collection includes the fallback. Background
+            // verification, direct lookup and replay must all stop at the mark.
+            for (uri, expected_probes) in [(&good, 1), (&broken, 2), (&missing, 2)] {
+                mark(uri, "./AGENTS.md");
+                let pos = gpui::point(gpui::px(28.0), gpui::px(1.0));
+                let (_, query) = view.link_query(pos);
+                assert_eq!(query.paths, [uri.as_str(), "./AGENTS.md"]);
+                let mut probes = 0;
+                query.resolve_with(|| true, |raw| {
+                    probes += 1;
+                    crate::links::resolve(raw, Some(&cwd), false)
+                });
+                assert_eq!(probes, expected_probes);
+                let name = if uri == &good { "other.md" } else { "AGENTS.md" };
+                assert_eq!(file_hit(view, 3, 0).unwrap().0.native, Some(Target::File(cwd.join(name))));
+            }
+            mark(&missing, "foo.1src/links.rs");
+            assert_eq!(file_hit(view, 11, 0).unwrap().0.native, Some(Target::Url(missing.clone())));
+            mark(&broken, "foo.1src/links.rs");
+            assert_eq!(file_hit(view, 11, 0).unwrap().0.native, Some(Target::File(cwd.join("src/links.rs"))));
+            view.grid.borrow_mut().vt.write(b"\x1b[H\x1b[2Jfoo.mdSrc/links.rs");
+            assert!(file_hit(view, 11, 0).is_none());
+            let encoded = format!("{base}/%ED%95%9C%20%EA%B8%80.md");
+            for uri in [
+                encoded.clone(), encoded.replace("file://", "file://localhost"),
+                encoded.replace("file://", "FiLe://LOCALHOST"), encoded.replace("file://", "file:"),
+            ] {
+                mark(&uri, "./other.md");
+                let expected = crate::links::resolve(&uri, None, false);
+                assert!(expected.verified_local_file());
+                let (click, spans) = file_hit(view, 3, 0).unwrap();
+                assert_eq!(click.native, expected.native, "{uri}");
+                assert_eq!(spans, [(0, 0, 9)]);
+                let rules: Vec<crate::links::Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                let (click, _) = file_hit(view, 3, 0).unwrap();
+                assert_eq!(click.native, expected.native);
+                assert_eq!(click.handlers[0].1["raw"], uri);
+                assert_eq!(click.handlers[0].1["path"], cwd.join("한 글.md").to_str().unwrap());
+                view.link_handlers.borrow_mut().clear();
+            }
+            mark("https://herdr.dev", "defaults/");
+            view.grid.borrow_mut().vt.write(format!("\x1b]8;;{broken}\x1b\\AGENTS.md\x1b]8;;\x1b\\").as_bytes());
+            let (first, spans) = file_hit(view, 3, 0).unwrap();
+            assert_eq!(first.native, Some(Target::Url("https://herdr.dev".into())));
+            assert_eq!(spans, [(0, 0, 8)]);
+            let (second, spans) = file_hit(view, 12, 0).unwrap();
+            assert_eq!(second.native, Some(Target::File(cwd.join("AGENTS.md"))));
+            assert_eq!(spans, [(0, 9, 17)]);
+            mark("https://herdr.dev", "defaults/");
+            view.grid.borrow_mut().vt.write(format!("\x1b]8;;{broken}\x1b\\AGENTS\x1b]8;;\x1b\\.md").as_bytes());
+            for x in 0..18 {
+                let (click, spans) = file_hit(view, x, 0).unwrap();
+                if x < 9 {
+                    assert_eq!(click.native, Some(Target::Url("https://herdr.dev".into())));
+                    assert_eq!(spans, [(0, 0, 8)]);
+                } else {
+                    assert_eq!(click.native, Some(Target::File(cwd.join("AGENTS.md"))), "{x}");
+                    assert_eq!(spans, [(0, 9, 17)]);
+                }
+            }
+            for uri in ["https://herdr.dev", "cursor://vscode-remote/example", "file://server/tmp/missing.md"] {
+                mark(uri, "./other.md");
+                assert_eq!(file_hit(view, 2, 0).unwrap().0.native, Some(Target::Url(uri.into())));
+            }
+            let rules: Vec<crate::links::Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+            view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+            for text in ["./missing.md", "https://example.com"] {
+                mark(&broken, text);
+                assert!(file_hit(view, 3, 0).is_none(), "a broken mark must not open {text}");
+            }
+            view.link_handlers.borrow_mut().clear();
+            mark(&broken, "./other.md");
+            view.address = "remote/t1".into();
+            assert_eq!(file_hit(view, 3, 0).unwrap().0.native, Some(Target::Url(broken)));
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn link_query_bounds_distinct_probes_across_joined_rows(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, point, px};
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (27, 10), cx));
+        view.update(cx, |view, _| {
+            let rows = (0..9).map(|i| format!("a{i}/b.md c{i}/d.md e{i}/f.md")).collect::<Vec<_>>();
+            view.grid.borrow_mut().vt.write(rows.join("\r\n").as_bytes());
+            let pos = point(px(9.0 * 10.0 + 1.0), px(18.0 * 4.0 + 1.0));
+            let (_, query) = view.link_query(pos);
+            assert_eq!(query.paths.len(), super::MAX_LINK_PATHS);
+            let unique = query.paths.iter().collect::<std::collections::HashSet<_>>();
+            assert_eq!(unique.len(), query.paths.len());
+            assert!(query.paths.iter().any(|p| p == "c4/d.md"));
+        });
+    }
+
+    fn check_guest_clicks(cx: &mut gpui::TestAppContext, view: &gpui::Entity<super::TerminalView>, col: u16, row: u16, raw: &str) {
+        use super::TerminalEvent;
+        use crate::links::{Click, Rule, Target};
+        use gpui::{AppContext, point, px};
+
+        let cwd = view.read_with(cx, |view, _| view.cwd.clone().unwrap());
+        let clicks = cx.new(|cx| {
+            cx.subscribe(view, |seen: &mut Vec<Click>, _, event: &TerminalEvent, _| {
+                if let TerminalEvent::Link(click) = event { seen.push(click.clone()); }
+            }).detach();
+            Vec::new()
+        });
+        let pos = point(px(9.0 * f32::from(col) + 1.0), px(18.0 * f32::from(row) + 1.0));
+        view.update(cx, |view, cx| {
+            view.clear_link_query();
+            // Route test clicks to an in-process event, never the OS opener.
+            let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+            *view.link_handlers.borrow_mut() = vec![("editor".into(), rules.into())];
+            assert!(view.click_guest_link(pos, cx));
+            assert!(view.link_click_resolver.is_some());
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.link_click_resolver.is_none());
+            let (_, query) = view.link_query(pos);
+            let resolved = query.resolve(|| true);
+            assert!(view.link_cache.request(Some(query.clone())));
+            assert!(view.link_cache.complete(&query, resolved));
+            assert!(view.click_guest_link(pos, cx));
+            assert!(view.link_click_resolver.is_none());
+        });
+        cx.run_until_parked();
+        clicks.read_with(cx, |seen, _| {
+            assert_eq!(seen.len(), 2);
+            for click in seen {
+                assert_eq!(click.native, Some(Target::File(cwd.join(raw))));
+                assert_eq!(click.handlers[0].1["raw"], raw);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn early_success_keeps_the_same_three_row_target_for_guest_hover_and_click(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-three-row-query-{}", std::process::id()));
+        let a = "a/x.md b/x.md c/x.md d/x.md";
+        let b = "k/x.md l/x.md m/x.md n/x.md";
+        let whole = format!("{a}{b} y.md");
+        for spelling in [a, &whole] {
+            let file = cwd.join(spelling);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (28, 4), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write(format!("{a}\r\n{b}\r\ny.md").as_bytes());
+            let (click, spans) = file_hit(view, 14, 0).unwrap();
+            assert_eq!(click.native, Some(Target::File(cwd.join(&whole))));
+            assert_eq!(spans, [(0, 0, 26), (1, 0, 26), (2, 0, 3)]);
+        });
+        check_guest_clicks(cx, &view, 14, 0, &whole);
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn separate_directory_and_file_entries_keep_their_own_clicks(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-independent-entries-{}", std::process::id()));
+        for (width, dir, file) in [(22, "./vendor/gpui-pre/", "src/window.rs"), (16, "./defaults/", "AGENTS.md")] {
+            for path in [cwd.join(file), cwd.join(dir).join(file)] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "").unwrap();
+            }
+            for marker in ["•", ">", "│"] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (width, 4), cx));
+                view.update(cx, |view, _| {
+                    view.cwd = Some(cwd.clone());
+                    view.grid.borrow_mut().vt.write(format!("{marker} {dir}\r\n{marker} {file}").as_bytes());
+                    for (row, raw) in [(0, dir), (1, file)] {
+                        let (click, spans) = file_hit(view, 5, row).unwrap();
+                        assert_eq!(click.native, Some(Target::File(cwd.join(raw))), "{marker} {raw}");
+                        assert_eq!(spans, [(row, 2, raw.len() as u16 + 1)]);
+                    }
+                });
+                for (row, raw) in [(0, dir), (1, file)] {
+                    check_guest_clicks(cx, &view, 5, row, raw);
+                }
+            }
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn joined_markdown_debris_restores_the_file_and_preserves_literal_particles(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-wrapped-tail-{}", std::process::id()));
+        let name = "Code/Games/공방의 잔광/AGENTS.md";
+        let literal = format!("{name}를");
+        std::fs::create_dir_all(cwd.join(name).parent().unwrap()).unwrap();
+        let label = "점.mdCode/Games/공방의\r\n  잔광/AGENTS.md를";
+        let marked = format!("\x1b]8;;file:///gone\u{fffd}\x1b\\{label}\x1b]8;;\x1b\\");
+        for (file, end) in [(name, 15), (literal.as_str(), 17)] {
+            std::fs::write(cwd.join(file), "").unwrap();
+            for text in [label, marked.as_str()] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (28, 4), cx));
+                view.update(cx, |view, _| {
+                    view.cwd = Some(cwd.clone());
+                    view.grid.borrow_mut().vt.write(text.as_bytes());
+                    for (row, start, last) in [(0, 5, 21), (1, 2, 17)] {
+                        for col in start..=last {
+                            let hit = file_hit(view, col, row);
+                            if row == 1 && col > end {
+                                assert!(hit.is_none(), "particle at {col}");
+                                continue;
+                            }
+                            let (click, spans) = hit.unwrap_or_else(|| panic!("{file} at {col},{row}"));
+                            assert_eq!(click.native, Some(Target::File(cwd.join(file))));
+                            assert_eq!(spans, [(0, 5, 21), (1, 2, end)]);
+                        }
+                    }
+                });
+            }
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_wrapped_bare_filename_and_spaced_parentheses_beat_shorter_files(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-bare-wrap-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        for name in ["기획", "기획 문서.md", "문서.md", "기획 (최종).md"] {
+            std::fs::write(cwd.join(name), "").unwrap();
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (10, 4), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write("기획\r\n문서.md".as_bytes());
+            for row in 0..2 {
+                let (click, spans) = file_hit(view, 1, row).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join("기획 문서.md"))));
+                assert_eq!(spans, [(0, 0, 3), (1, 0, 6)]);
+            }
+        });
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 4), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write("./기획 (최종).md:42:7을 (1권)".as_bytes());
+            for col in [1, 6, 7, 10, 15, 20] {
+                let (click, spans) = file_hit(view, col, 0).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join("기획 (최종).md"))));
+                assert_eq!(spans, [(0, 0, 20)]);
+            }
+            assert!(file_hit(view, 21, 0).is_none());
+            assert!(file_hit(view, 25, 0).is_none());
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn remote_word_wrap_never_probes_the_desktop_join(cx: &mut gpui::TestAppContext) {
+        use crate::links::{self, Rule, Target};
+        use gpui::{AppContext, point, px};
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "remote/t1".into(), (20, 4), cx));
+        view.update(cx, |view, _| {
+            let joined = "/tmp/공방의 잔광/AGENTS.md";
+            view.grid.borrow_mut().vt.write("/tmp/공방의\r\n  잔광/AGENTS.md".as_bytes());
+            for handlers in [false, true] {
+                if handlers {
+                    let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                    view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                }
+                for row in [0, 1] {
+                    let mut probes = Vec::new();
+                    let hit = view.link_at_with(point(px(46.0), px(18.0 * row as f32 + 1.0)), |raw| {
+                        probes.push(raw.to_owned());
+                        let mut result = links::resolve(raw, None, true);
+                        result.native = (raw == joined).then(|| Target::File(joined.into()));
+                        Some(result)
+                    });
+                    assert!(!probes.iter().any(|p| p == joined));
+                    if handlers {
+                        let Some((super::LinkTarget::External(click), spans)) = hit else { panic!("missing original remote match") };
+                        assert!(click.native.is_none());
+                        assert_eq!(spans.len(), 1);
+                        assert_ne!(click.handlers[0].1["raw"], joined);
+                    } else {
+                        assert!(hit.is_none());
+                    }
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn four_row_word_wrap_fits_the_guest_query_on_every_row(cx: &mut gpui::TestAppContext) {
+        use crate::links::{self, Target};
+        use gpui::{AppContext, point, px};
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (12, 5), cx));
+        view.update(cx, |view, _| {
+            let path = "/tmp/공방의 잔광/design/plans/기획 문서.md";
+            view.grid.borrow_mut().vt.write("/tmp/공방의\r\n잔광/design\r\n/plans/기획\r\n문서.md".as_bytes());
+            for row in 0..4 {
+                let pos = point(px(19.0), px(row as f32 * 18.0 + 1.0));
+                let (_, query) = view.link_query(pos);
+                assert!(query.paths.iter().any(|p| p == path), "row {row}: {query:?}");
+                let hit = view.link_at_with(pos, |candidate| {
+                    assert!(query.paths.iter().any(|p| p == candidate));
+                    // Supply a virtual file without writing to the user's /tmp.
+                    let mut link = links::resolve("missing.md", None, false);
+                    link.native = (candidate == path).then(|| Target::File(path.into()));
+                    Some(link)
+                });
+                let Some((super::LinkTarget::External(click), spans)) = hit else { panic!("missed row {row}") };
+                assert_eq!(click.native, Some(Target::File(path.into())));
+                assert_eq!(spans, [(0, 0, 10), (1, 0, 10), (2, 0, 10), (3, 0, 6)]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn real_spaced_names_and_balanced_parentheses_win_over_shorter_files(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-parentheses-{}", std::process::id()));
+        let long = "공방의 잔광/기획(초안).md";
+        let listed = "Code/Games/공방의 잔광/AGENTS.md";
+        for name in [long, "공방의 잔광/기획", "기획 문서.md", "문서.md", "src/links.rs", listed] {
+            let file = cwd.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (100, 6), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let text = format!("./{long}:42:7을 (1권)\r\n기획 문서.md. (1권)\r\nfoo.1src/links.rs\r\n주요 문서 목록 {listed} README.md PLAN.md STATE.md");
+            view.grid.borrow_mut().vt.write(text.as_bytes());
+            assert!(file_hit(view, 11, 2).is_none());
+            for x in [15, 29, 36, 44] {
+                assert_eq!(file_hit(view, x, 3).unwrap().0.native, Some(Target::File(cwd.join(listed))));
+            }
+            let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+            view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+            for x in [1, 15, 20, 28] {
+                let (click, spans) = file_hit(view, x, 0).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join(long))));
+                assert_eq!(click.handlers[0].1["line"], 42);
+                assert_eq!(click.handlers[0].1["column"], 7);
+                assert!(file_hit(view, spans[0].2 + 1, 0).is_none());
+            }
+            for x in [0, 4, 6, 10] {
+                assert_eq!(file_hit(view, x, 1).unwrap().0.native, Some(Target::File(cwd.join("기획 문서.md"))));
+            }
+            assert!(file_hit(view, 15, 1).is_none());
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
     #[gpui::test]
     fn attach_errors_do_not_announce_a_terminal_exit(cx: &mut gpui::TestAppContext) {
         use gpui::*;
@@ -5015,8 +5577,8 @@ mod tests {
     #[test]
     fn link_cache_never_applies_another_hover_or_folder_result() {
         use super::*;
-        let first = LinkQuery { cwd: Some("/first".into()), paths: vec!["src/main.rs".into()] };
-        let second = LinkQuery { cwd: Some("/second".into()), paths: first.paths.clone() };
+        let first = LinkQuery { cwd: Some("/first".into()), paths: vec!["src/main.rs".into()], marked: false };
+        let second = LinkQuery { cwd: Some("/second".into()), ..first.clone() };
         let mut cache = LinkCache::default();
         assert!(first.resolve(|| false).is_empty(), "a stale hover must not start filesystem checks");
         assert!(cache.request(Some(first.clone())));

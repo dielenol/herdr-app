@@ -1201,7 +1201,13 @@ Herdr offers the same URLs and paths it detects for native clicks, including
 recognized paths that are missing or remote. Rules use Rust regex search.
 File rules match decoded `file:` paths, and URL rules match the full URI.
 Each mod gets the link kind from its first matching rule. Plain paths use the
-native diagnostic suffix fallback. Bare filenames and backslash paths are skipped.
+native diagnostic suffix fallback. For local terminals Herdr also checks
+bare filenames with extensions, paths with spaces and Windows drive paths
+such as `C:\work\notes.md`. These extra matches require a verified file.
+Remote terminals and unresolved paths use the original URL and path patterns.
+If a local OSC 8 file URI cannot be verified, Herdr tries the visible text,
+including wrapped lines, for a verified file. Without one, a damaged local
+URI containing U+FFFD is ignored. Other OSC 8 destinations keep precedence.
 The first time a mod has link rules on a personal layout, Herdr adds it to
 that layout. Edit `link_handlers` to reorder or remove it.
 
