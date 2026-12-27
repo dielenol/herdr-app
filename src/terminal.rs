@@ -2,9 +2,12 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 mod drag_paths;
+mod semantic_highlight;
 
+pub(crate) use semantic_highlight::{Checkpoint, CheckpointTable};
 use crate::hc::{Core, Stream};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
+use semantic_highlight::{Highlighter, Ink, Style as SemanticStyle};
 use ghostty_sys::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -170,6 +173,8 @@ struct ProgramPadding {
 struct Grid {
     padding: Option<ProgramPadding>,
     vt: Vt,
+    is_agent: bool,
+    highlighter: Highlighter,
     fitted: (u16, u16),
     size_control: bool,
     leads: Option<bool>,
@@ -204,10 +209,18 @@ struct Grid {
     /// coordinates (wider than the few px drawn).
     thumb: Option<Bounds<Pixels>>,
     track: Option<Bounds<Pixels>>,
-    /// Each row's drawing by position, kept while the row is the same (`Rc`).
-    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
-    /// Font size, cell size, cell font, bold weight, loaded fonts, `font_ligatures`, and `terminal_rtl` used to draw.
-    painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
+    painted: Vec<PaintedRow>,
+    /// Font and cell metrics, loaded fonts, ligatures, RTL and agent highlighting.
+    painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool, bool),
+}
+
+struct PaintedRow {
+    cells: Rc<Vec<vt::Cell>>,
+    ops: Vec<RowOp>,
+    cursor: Option<usize>,
+    /// An unchanged row may be in a different block, or use new theme colors.
+    style: Option<SemanticStyle>,
+    search: Vec<vt::SearchSpan>,
 }
 
 pub struct TerminalView {
@@ -332,19 +345,19 @@ impl Grid {
     }
 
     /// Resolve the color from the resized frame that this canvas will paint.
-    fn frame_for_padding(&mut self) -> Option<vt::Frame> {
+    fn frame_for_padding(&mut self) -> Option<vt::CapturedFrame> {
         let padding = self.padding.as_mut()?;
         if padding.background.is_none() && !self.vt.might_render_alt() {
             return None;
         }
-        let frame = self.vt.frame();
+        let (frame, transcript) = self.vt.captured_frame();
         padding.choice = frame.alt_screen.then(|| padding_background(&frame, padding.choice)).flatten();
         padding.background = match padding.choice {
             Some(Some(color)) => Some(color),
             Some(None) if frame.bg != vt::theme().bg && crate::settings::get().terminal_opacity == 1. => Some(frame.bg),
             _ => None,
         };
-        Some(frame)
+        Some((frame, transcript))
     }
 
     fn fit(&mut self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
@@ -439,6 +452,8 @@ impl TerminalView {
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
+                is_agent: false,
+                highlighter: Highlighter::default(),
                 fitted: (size_hint.0.max(2), size_hint.1.max(1)),
                 size_control: core.supports_size_control(),
                 leads: None,
@@ -460,7 +475,7 @@ impl TerminalView {
                 thumb: None,
                 track: None,
                 painted: Vec::new(),
-                painted_with: (0, Size::default(), font(""), 0, 0, false, false),
+                painted_with: (0, Size::default(), font(""), 0, 0, false, false, false),
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -511,7 +526,9 @@ impl TerminalView {
             let (cols, rows) = g.fitted;
             // The core repaints the whole screen (and history) on attach.
             let cell = device_cell(g.cell, g.scale);
+            let agent = g.is_agent;
             g.vt = Vt::new(cols, rows);
+            g.vt.set_agent(agent);
             g.vt.resize(cols, rows, cell.0, cell.1);
             if self.search_open {
                 g.vt.start_search(&self.search_query);
@@ -642,6 +659,15 @@ impl TerminalView {
         let mut g = self.grid.borrow_mut();
         let cell = device_cell(g.cell, g.scale);
         g.refresh_theme(&vt::theme(), cell, None);
+    }
+
+    pub(crate) fn set_agent(&mut self, is_agent: bool, cx: &mut Context<Self>) {
+        let mut grid = self.grid.borrow_mut();
+        if grid.is_agent != is_agent {
+            grid.is_agent = is_agent;
+            grid.vt.set_agent(is_agent);
+            cx.notify();
+        }
     }
 
     pub fn set_scrollback_lines(&mut self, lines: u32, cx: &mut Context<Self>) {
@@ -2641,7 +2667,7 @@ enum RowOp {
 /// A row's drawing: its backgrounds, merged into runs of one color, then its
 /// text in runs of one style (wide characters, sprites and icons on their own),
 /// then its underlines and strikethroughs.
-fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: &mut Window) -> Vec<RowOp> {
+fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, style: Option<(SemanticStyle, &[vt::SearchSpan])>, window: &mut Window) -> Vec<RowOp> {
     crate::bench::count(&crate::bench::ROWS);
     // Right-to-left text is drawn in visual order; the cursor follows its cell.
     let settings = crate::settings::get();
@@ -2651,6 +2677,10 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         None => (row, cursor),
     };
     let map = visual.as_ref().map(|visual| visual.map.as_slice());
+    let foreground = |x: usize| {
+        let c = &row[x];
+        style.map_or_else(|| Ink::original(c), |(style, spans)| style.paint_color(c, map.map_or(x, |m| m[x]), spans))
+    };
     let ligatures = settings.font_ligatures;
     let mut ops = Vec::new();
     let mut x = 0;
@@ -2676,7 +2706,8 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         if c.text.is_empty() && c.underline.is_none() && !c.strike {
             continue;
         }
-        let color = cell_color(c);
+        let fg = foreground(start);
+        let color = cell_color(fg);
         if crate::sprites::is_sprite(&c.text) {
             ops.push(RowOp::Sprite { x: start, text: c.text.clone(), color });
             continue;
@@ -2710,7 +2741,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
                 let d = &row[x];
                 let same = !d.wide
                     && (!ligatures || d.painted_bg() == c.painted_bg())
-                    && d.fg == c.fg
+                    && foreground(x) == fg
                     && d.bold == c.bold
                     && d.italic == c.italic
                     && d.faint == c.faint
@@ -2757,18 +2788,17 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
             .with_cell_positions(&positions, width);
         ops.push(RowOp::Text { x: start, line });
     }
-    row_decorations(row, &mut ops);
+    row_decorations(row, foreground, &mut ops);
     ops
 }
 
-/// A cell's text color, dimmed when faint.
-fn cell_color(c: &vt::Cell) -> Hsla {
-    hsla(c.fg).opacity(if c.faint { 0.6 } else { 1.0 })
+fn cell_color(ink: Ink) -> Hsla {
+    hsla(ink.rgb).opacity(ink.alpha)
 }
 
 /// A row's underlines and strikethroughs, from its cells alone, so sprites,
 /// icons and blanks get them too. Neighbours that look the same share one.
-fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
+fn row_decorations(row: &[vt::Cell], foreground: impl Fn(usize) -> Ink, ops: &mut Vec<RowOp>) {
     let mut x = 0;
     while x < row.len() {
         let c = &row[x];
@@ -2777,7 +2807,7 @@ fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
         if c.underline.is_none() && !c.strike {
             continue;
         }
-        let color = cell_color(c);
+        let color = cell_color(foreground(start));
         let underline = c.underline.map(|s| (s, c.underline_color.map_or(color, |u| hsla(u).opacity(color.a))));
         let strike = c.strike.then_some(color);
         match ops.last_mut() {
@@ -2937,7 +2967,7 @@ fn paint_size_hatch(pane: Bounds<Pixels>, content: Bounds<Pixels>, window: &mut 
     }
 }
 
-fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
+fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::CapturedFrame>, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
         BelowBackground,
@@ -2953,7 +2983,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     // Rows rarely fill the height exactly: split what's left above and below.
     let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
-    let frame = frame.unwrap_or_else(|| g.vt.frame());
+    let (frame, transcript) = frame.unwrap_or_else(|| g.vt.captured_frame());
+    let settings = crate::settings::get();
+    let is_agent = g.is_agent;
+    let styles = g.highlighter.styles(&frame, transcript.as_ref(), is_agent, &settings);
     let padding = g.padding.as_ref().filter(|_| frame.alt_screen).map(|padding| padding.choice.flatten());
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
     let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
@@ -3041,11 +3074,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     // Each row's drawing is built once and painted again while the row is the
     // same (`Vt::frame` keeps a row libghostty didn't change): an agent's spinner
     // line rebuilds one row, not the whole screen.
-    let settings = crate::settings::get();
     let ligatures = settings.font_ligatures;
     let cursor = frame.cursor_cell.filter(|_| ligatures);
     // The whole cell font and the bold weight, so a weight change redraws kept rows too.
-    let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), settings.font_weight_bold, crate::settings::fonts_added(), ligatures, settings.terminal_rtl);
+    let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), settings.font_weight_bold, crate::settings::fonts_added(), ligatures, settings.terminal_rtl, !styles.is_empty());
     // When every row changed (output scrolling), nothing is kept: the next
     // frame would find none of them the same.
     let mut painted = std::mem::take(&mut grid.borrow_mut().painted);
@@ -3053,21 +3085,40 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         painted.clear();
     }
     painted.truncate(frame.rows.len());
+    let mut hits = Vec::new();
+    if !frame.search_spans.is_empty() && !styles.is_empty() {
+        hits.resize_with(frame.rows.len(), Vec::new);
+        for &span in &frame.search_spans {
+            let y = span.row as usize;
+            if styles.get(y).is_some_and(Option::is_some) {
+                hits[y].push(span);
+            }
+        }
+    }
     for (y, row) in frame.rows.iter().enumerate() {
         let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
-        if frame.all || painted.get(y).is_none_or(|(r, _, c)| !Rc::ptr_eq(r, row) || *c != column) {
-            let ops = row_ops(row, cell, column, window);
+        let style = styles.get(y).copied().flatten();
+        let search = hits.get_mut(y).map(std::mem::take).unwrap_or_default();
+        if painted.get(y).is_none_or(|p| !Rc::ptr_eq(&p.cells, row) || p.cursor != column || p.style != style || p.search != search) {
+            let ops = row_ops(row, cell, column, style.map(|s| (s, search.as_slice())), window);
+            let entry = PaintedRow { cells: row.clone(), ops, cursor: column, style, search };
             if y < painted.len() {
-                painted[y] = (row.clone(), ops, column);
+                painted[y] = entry;
             } else {
-                painted.push((row.clone(), ops, column));
+                painted.push(entry);
             }
         }
     }
 
     let mut selection = Vec::new();
-    for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
+    for (y, row) in painted.iter().enumerate() {
+        // Opaque program backgrounds cover the tint. Selection and search
+        // are painted later, above both the tint and the stripe.
+        if let Some(style) = row.style {
+            let b = Bounds::new(at(0, y), size(cell.width * row.cells.len() as f32, cell.height));
+            window.paint_quad(fill(snap_box(b), hsla(style.stripe).opacity(style.tint)));
+        }
+        for op in &row.ops {
             if let RowOp::Bg { from, to, color, selected } = op {
                 let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
                 let quad = fill(snap_box(b), *color);
@@ -3077,6 +3128,14 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
                     window.paint_quad(quad);
                 }
             }
+        }
+        if let Some(style) = row.style {
+            // Use the left padding when available. With no padding, soften
+            // the edge under the first glyph and leave its position intact.
+            let x = (origin.x - px(6.)).max(bounds.left());
+            let alpha = if x + px(3.) > origin.x { 0.38 } else { 0.9 };
+            let b = Bounds::new(point(x, at(0, y).y), size(px(3.), cell.height));
+            window.paint_quad(fill(snap_box(b), hsla(style.stripe).opacity(alpha)));
         }
     }
     paint_images(ImageLayer::BelowText, window);
@@ -3099,8 +3158,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             if start >= end {
                 continue;
             }
-            let opacity = if selected { 0.55 } else { 0.28 };
-            let highlight = crate::settings::color("accent").opacity(opacity);
+            let highlight = semantic_highlight::search_highlight(crate::settings::color("accent"), selected);
             let runs = visual_row(y).map(|visual| bidi_visual_runs(&visual.map, start, end - 1));
             for &(from, to) in runs.as_deref().unwrap_or(&[(start, end - 1)]) {
                 let b = Bounds::new(at(from, y), size(cell.width * (to + 1 - from) as f32, cell.height));
@@ -3108,8 +3166,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             }
         }
     }
-    for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
+    for (y, row) in painted.iter().enumerate() {
+        for op in &row.ops {
             match op {
                 RowOp::Bg { .. } => {}
                 RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
@@ -3828,6 +3886,203 @@ impl Focusable for TerminalView {
 mod tests {
     use super::{ScrollTarget, pages_to_lines, scroll_target, scroll_state_changed};
     use serde_json::{Value, json};
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct SemanticScene(std::rc::Rc<std::cell::RefCell<super::Grid>>);
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl gpui::Render for SemanticScene {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use super::*;
+            let grid = self.0.clone();
+            canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                paint_grid(bounds, &grid, false, None, window, cx);
+            }).size_full()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn semantic_highlight_search_contrast_and_cache_follow_the_active_hit() {
+        use super::*;
+        use crate::settings;
+        let saved = settings::get();
+        for theme in ["graphite", "paper"] {
+            let mut cx = HeadlessAppContext::with_platform(
+                Arc::new(NoopTextSystem::new()), Arc::new(()), gpui_platform::current_headless_renderer,
+            );
+            settings::set(settings::Settings { theme: theme.into(), terminal_padding: [10., 6.], ..Default::default() });
+            let window = cx.open_window(size(px(236.), px(48.)), |window, cx| {
+                let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (24, 2), cx));
+                view.update(cx, |v, cx| v.set_agent(true, cx));
+                let grid = view.read(cx).grid.clone();
+                {
+                    let mut g = grid.borrow_mut();
+                    g.fit(24, 2, size(px(9.), px(18.)), window.scale_factor());
+                    // NoopTextSystem doesn't rasterize glyphs. A strike draws
+                    // the same foreground as a fully covered glyph pixel.
+                    g.vt.write("\x1b[?25l\x1b[9m[주의] STATUS\r\n\x1b[2m[주의] STATUS".as_bytes());
+                }
+                cx.new(|_| SemanticScene(grid))
+            }).unwrap();
+            let grid = window.update(&mut cx, |view, _, _| view.0.clone()).unwrap();
+            let mut draw = || {
+                window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+                window.render_current_to_image(&mut cx).unwrap()
+            };
+            let original = draw();
+            let rows: Vec<_> = grid.borrow().painted.iter().map(|r| r.cells.clone()).collect();
+            {
+                let mut g = grid.borrow_mut();
+                g.vt.start_search("STATUS");
+                for _ in 0..20 {
+                    if g.vt.search_progress().complete { break; }
+                    g.vt.progress_search();
+                }
+                assert_eq!(g.vt.search_progress().total, 2);
+            }
+            let scale = original.width() / 236;
+            let colors = |image: &image::RgbaImage, y: usize| {
+                let top = (6 + 18 * y as u32) * scale;
+                let pixel = |offset| {
+                    let [r, g, b, _] = image.get_pixel(95 * scale, top + offset).0;
+                    Rgb(r, g, b)
+                };
+                let bg = pixel(scale);
+                let fg = (0..18 * scale).map(pixel).find(|&c| c != bg).expect("visible strike");
+                assert!(vt::contrast(fg, bg) >= 4.5, "{theme} row {y}: {fg:?} over {bg:?}");
+                (fg, bg)
+            };
+            // SGR 2 must remain readable against the tint without a search.
+            colors(&original, 1);
+            let unselected = draw();
+            for active in [1, 0] {
+                assert!(grid.borrow_mut().vt.search_navigate(false));
+                let image = draw();
+                for (y, cells) in rows.iter().enumerate() {
+                    let g = grid.borrow();
+                    let row = &g.painted[y];
+                    assert!(Rc::ptr_eq(&row.cells, cells));
+                    assert_eq!(row.search.len(), 1);
+                    assert_eq!(row.search[0].selected, y == active);
+                    assert_eq!(colors(&image, y) != colors(&unselected, y), y == active);
+                }
+            }
+            // Changing just the accent alpha must invalidate the same rows.
+            // The second hit is SGR 2. Its actual composited pixels count.
+            let mut custom = (*settings::get()).clone();
+            let rgb = if theme == "graphite" { "#ffffff" } else { "#000000" };
+            let mut previous = None;
+            for alpha in ["ff", "33"] {
+                custom.colors.insert("accent".into(), format!("{rgb}{alpha}"));
+                settings::set(custom.clone());
+                let image = draw();
+                let now = colors(&image, 0);
+                if let Some((fg,bg)) = previous {
+                    assert_ne!(now.0, fg);
+                    assert_ne!(now.1, bg);
+                }
+                previous = Some(now);
+                for (y, cells) in rows.iter().enumerate() {
+                    assert!(Rc::ptr_eq(&grid.borrow().painted[y].cells, cells));
+                    colors(&image, y);
+                }
+                assert!(grid.borrow_mut().vt.search_navigate(false));
+                colors(&draw(), 1);
+                assert!(grid.borrow_mut().vt.search_navigate(false));
+            }
+            grid.borrow_mut().vt.clear_search();
+            assert_eq!(draw(), original);
+            assert!(grid.borrow().painted.iter().all(|p| p.search.is_empty()));
+        }
+        settings::set((*saved).clone());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn semantic_highlight_headless_layers_and_cache() {
+        use super::*;
+        use crate::settings;
+
+        // The native macOS platform requires the main thread. Use real GPU
+        // readback with deterministic text metrics for these layer checks.
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem::new()), Arc::new(()), gpui_platform::current_headless_renderer,
+        );
+        let saved = settings::get();
+        let mut settings = settings::Settings::default();
+        settings::set(settings.clone());
+        let window = cx.open_window(size(px(236.), px(102.)), |window, cx| {
+            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (24, 5), cx));
+            view.update(cx, |v, cx| v.set_agent(true, cx));
+            let grid = view.read(cx).grid.clone();
+            {
+                let mut g = grid.borrow_mut();
+                g.fit(24, 5, size(px(9.), px(18.)), window.scale_factor());
+                g.vt.write("\x1b[?25l[결정 필요]\r\n  1. A\x1b[48;2;20;90;120m  \x1b[0m\r\n[주의] needle\r\n일반 출력\r\n[완료]".as_bytes());
+                g.vt.select_at(Some(vt::CellPosition { row: 1, col: 4 }), None, "cell").unwrap();
+                g.vt.start_search("needle");
+                for _ in 0..20 {
+                    if g.vt.search_progress().complete { break; }
+                    g.vt.progress_search();
+                }
+                assert_eq!(g.vt.search_progress().total, 1);
+            }
+            cx.new(|_| SemanticScene(grid))
+        }).unwrap();
+        let grid = window.update(&mut cx, |view, _, _| view.0.clone()).unwrap();
+        let mut draw = || {
+            window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+            window.render_current_to_image(&mut cx).unwrap()
+        };
+        let initial = draw();
+        let scale = initial.width() / 236;
+        let pixel = |image: &image::RgbaImage, x: u32, y: u32| image.get_pixel(x * scale, (7 + 18 * y) * scale).0;
+        let base = pixel(&initial, 200, 3);
+        let stripe = pixel(&initial, 4, 0);
+        assert_ne!(stripe, base);
+        for x in 0..10 * scale {
+            assert_eq!(initial.get_pixel(x, 7 * scale).0 == stripe, (4 * scale..7 * scale).contains(&x));
+        }
+        assert_eq!(pixel(&initial, 4, 1), stripe);
+        assert_ne!(pixel(&initial, 200, 1), base);
+        assert_eq!(pixel(&initial, 66, 1), [20, 90, 120, 255], "program background");
+        let Rgb(r, g, b) = vt::theme().selection_bg;
+        assert_eq!(pixel(&initial, 50, 1), [r, g, b, 255], "selection above the tint");
+        assert_ne!(pixel(&initial, 100, 2), pixel(&initial, 200, 2), "search above the tint");
+
+        // Invalid user overrides still produce diagnostics, then render
+        // using the base theme. Go through the normal settings composition.
+        for key in ["working", "accent"] {
+            let person: settings::Person = serde_json::from_value(json!({"colors": {(key): "red-빨강"}})).unwrap();
+            let mut composed = settings::Settings::compose(&person, &crate::layout::Look::default(), true);
+            assert!(composed.problems().iter().any(|p| p.contains(key)));
+            composed.theme.clone_from(&settings.theme);
+            settings::set(composed);
+            assert_eq!(draw(), initial);
+        }
+        // Only a chrome token changes. The same VT cells must get new paint.
+        let option = grid.borrow().painted[1].cells.clone();
+        settings.colors.insert("working".into(), "#ff8c1a".into());
+        settings::set(settings.clone());
+        assert_ne!(pixel(&draw(), 4, 1), stripe);
+        assert!(Rc::ptr_eq(&option, &grid.borrow().painted[1].cells));
+        settings.terminal_semantic_highlight = false;
+        settings::set(settings.clone());
+        let off = draw();
+        assert_eq!(pixel(&off, 4, 1), base);
+        assert_eq!(pixel(&off, 200, 1), base);
+        settings.terminal_semantic_highlight = true;
+        settings::set(settings);
+        grid.borrow_mut().is_agent = false;
+        assert_eq!(draw(), off);
+        grid.borrow_mut().is_agent = true;
+        assert_ne!(pixel(&draw(), 4, 1), base);
+        grid.borrow_mut().vt.write(b"\x1b[H\x1b[2Kordinary");
+        assert_eq!(pixel(&draw(), 4, 1), base, "a replaced header invalidates its unchanged options");
+        assert!(Rc::ptr_eq(&option, &grid.borrow().painted[1].cells));
+        settings::set((*saved).clone());
+    }
 
     #[test]
     fn scroll_refreshes_only_when_leaving_or_reaching_end_or_alternate_screen() {
@@ -5927,7 +6182,7 @@ mod tests {
                             let mut row = vec![vt::Cell { text: text.to_string(), wide, fg: vt::Rgb(255, 0, 0), ..Default::default() }];
                             if wide { row.push(vt::Cell::default()); }
                             row.push(vt::Cell { text: "a".into(), fg: vt::Rgb(255, 255, 255), ..Default::default() });
-                            for op in row_ops(&row, cell, None, window) {
+                            for op in row_ops(&row, cell, None, None, window) {
                                 if let RowOp::Text { x, line } = op {
                                     line.paint(point(px(4.) + cell.width * x as f32, cell.height * y as f32), cell.height, TextAlign::Left, None, window, cx).unwrap();
                                 }
@@ -5956,7 +6211,7 @@ mod tests {
             let image = window.render_to_image().unwrap();
             let row: Vec<_> = ["a", "🕹", "a", "🖥", "a", "🌡", "a"].into_iter()
                 .map(|text| vt::Cell { text: text.into(), ..Default::default() }).collect();
-            let ops = row_ops(&row, cell_size(window), None, window);
+            let ops = row_ops(&row, cell_size(window), None, None, window);
             let text: Vec<_> = ops.iter().filter_map(|op| match op {
                 RowOp::Text { x, line } => Some((*x, line.font_size)),
                 _ => None,
@@ -5968,7 +6223,7 @@ mod tests {
             }
             for text in ["🕹\u{fe0f}", "🖥\u{fe0f}", "🌡\u{fe0f}"] {
                 let row = [vt::Cell { text: text.into(), wide: true, ..Default::default() }];
-                for op in row_ops(&row, cell_size(window), None, window) {
+                for op in row_ops(&row, cell_size(window), None, None, window) {
                     if let RowOp::Text { line, .. } = op { assert_eq!(line.font_size, px(24.)); }
                 }
             }
@@ -6012,7 +6267,7 @@ mod tests {
         window.update(cx, |_, window, _| {
             for (text, wide) in [("\u{3000}", true), ("\u{a0}", false), ("\u{2003}", false)] {
                 let row = [vt::Cell { text: text.into(), wide, ..Default::default() }, vt::Cell::default()];
-                let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+                let ops = row_ops(&row, size(px(8.), px(16.)), None, None, window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                     RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                     _ => None,
@@ -6022,7 +6277,7 @@ mod tests {
             for text in ["", " ", "   "] {
                 for (underline, strike) in [(false, false), (true, false), (false, true)] {
                     let row = [vt::Cell { text: text.into(), underline: underline.then_some(vt::Underline::Single), strike, ..Default::default() }];
-                    let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+                    let ops = row_ops(&row, size(px(8.), px(16.)), None, None, window);
                     assert_eq!(ops.iter().filter(|op| matches!(op, RowOp::Text { .. })).count(), usize::from(underline || strike));
                 }
             }
@@ -6038,7 +6293,7 @@ mod tests {
             let (fg, red, blue) = (Rgb(200, 200, 200), Rgb(255, 0, 0), Rgb(0, 0, 255));
             let cell = |text: &str, underline, underline_color| vt::Cell { text: text.into(), fg, underline, underline_color, ..Default::default() };
             let decorations = |row: &[vt::Cell], window: &mut Window| -> Vec<_> {
-                row_ops(row, size(px(8.), px(16.)), None, window).iter().filter_map(|op| match op {
+                row_ops(row, size(px(8.), px(16.)), None, None, window).iter().filter_map(|op| match op {
                     RowOp::Decoration { from, to, underline, strike } => Some((*from, *to, *underline, *strike)),
                     _ => None,
                 }).collect()
@@ -6077,7 +6332,7 @@ mod tests {
         row[2].bg = Some(vt::Rgb(10, 20, 30));
         let window = cx.add_window(|_, _| Empty);
         window.update(cx, |_, window, _| {
-            let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+            let ops = row_ops(&row, size(px(8.), px(16.)), None, None, window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                 RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                 _ => None,
@@ -6103,7 +6358,7 @@ mod tests {
                 (Some(1), vec![(0, "a"), (1, "="), (2, ">b")]),
                 (Some(2), vec![(0, "a="), (2, ">"), (3, "b")]),
             ] {
-                let ops = row_ops(&row, size(px(8.), px(16.)), cursor, window);
+                let ops = row_ops(&row, size(px(8.), px(16.)), cursor, None, window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                     RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                     _ => None,
@@ -6239,7 +6494,7 @@ mod tests {
         let window = cx.add_window(|_, _| Empty);
 
         window.update(cx, |_, window, _| {
-            let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
+            let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, None, window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                 RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                 _ => None,
@@ -6263,7 +6518,7 @@ mod tests {
                 settings.font_size = font_size;
                 settings.zoom = zoom;
                 crate::settings::set(settings);
-                let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
+                let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, None, window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                     RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                     _ => None,
@@ -6293,7 +6548,7 @@ mod tests {
                         let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
                             text: c.to_string(), underline: underline.then_some(crate::vt::Underline::Single), strike, ..Default::default()
                         }).collect();
-                        let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                        let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, None, window);
                         let rendered: String = ops.iter().filter_map(|op| match op {
                             super::RowOp::Text { line, .. } => Some(line.text.as_ref()),
                             _ => None,
@@ -6323,7 +6578,7 @@ mod tests {
                     let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
                         text: c.to_string(), bold, italic, ..Default::default()
                     }).collect();
-                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, None, window);
                     assert_eq!(ops.len(), 1, "{text:?}");
                     let super::RowOp::Text { x, line } = &ops[0] else { panic!("configured font was bypassed") };
                     assert_eq!(*x, 0);
@@ -6341,7 +6596,7 @@ mod tests {
                 let text = char::from_u32(code).unwrap().to_string();
                 for decorated in [false, true] {
                     let row = [crate::vt::Cell { text: text.clone(), underline: decorated.then_some(crate::vt::Underline::Single), strike: decorated, ..Default::default() }];
-                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, None, window);
                     assert_eq!(ops.iter().filter(|op| !matches!(op, super::RowOp::Decoration { .. })).count(), 1, "U+{code:X}");
                     match &ops[0] {
                         super::RowOp::Text { x, line } => { assert_eq!(*x, 0); assert_eq!(line.text.as_ref(), text); }

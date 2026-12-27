@@ -190,8 +190,8 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
 fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
     let f: ThemeFile = serde_json::from_str(text).map_err(|e| format!("themes/{name}.json: {e}"))?;
     let c = |k: &str, v: &str| {
-        let h = v.trim().trim_start_matches('#');
-        (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().ok_or(format!("themes/{name}.json: {k} {v:?} is not #rrggbb"))
+        parse_color_value(v).and_then(|(rgb, alpha)| alpha.is_none().then_some(rgb))
+            .ok_or_else(|| format!("themes/{name}.json: {k} {v:?} is not #rrggbb"))
     };
     let mut ansi = [0; 16];
     for (i, v) in f.ansi.iter().enumerate() {
@@ -396,6 +396,8 @@ pub struct Person {
     pub font_ligatures: bool,
     /// Reorder right-to-left text in terminal panes.
     pub terminal_rtl: bool,
+    /// Distinguish prompts, worker messages and Korean status labels in agent panes.
+    pub terminal_semantic_highlight: bool,
     /// Cell height multiplier, 0.8..2.
     pub terminal_line_height: f32,
     /// Cell width multiplier, 0.8..2.
@@ -502,6 +504,7 @@ impl Default for Person {
             font_weight_bold: None,
             font_ligatures: false,
             terminal_rtl: false,
+            terminal_semantic_highlight: true,
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
@@ -535,6 +538,7 @@ pub struct Settings {
     pub font_weight_bold: u16,
     pub font_ligatures: bool,
     pub terminal_rtl: bool,
+    pub terminal_semantic_highlight: bool,
     /// Cell height multiplier, 0.8..2.
     pub terminal_line_height: f32,
     /// Cell width multiplier, 0.8..2.
@@ -601,6 +605,7 @@ impl Default for Settings {
             font_weight_bold: 700,
             font_ligatures: false,
             terminal_rtl: false,
+            terminal_semantic_highlight: true,
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
@@ -649,6 +654,7 @@ impl Settings {
             font_weight_bold: look.font_weight_bold.or(person.font_weight_bold).unwrap_or(d.font_weight_bold),
             font_ligatures: person.font_ligatures,
             terminal_rtl: person.terminal_rtl,
+            terminal_semantic_highlight: person.terminal_semantic_highlight,
             terminal_line_height: look.terminal_line_height.unwrap_or(person.terminal_line_height).clamp(0.8, 2.0),
             terminal_cell_width: look.terminal_cell_width.unwrap_or(person.terminal_cell_width).clamp(0.8, 2.0),
             terminal_scroll_speed: look.terminal_scroll_speed.unwrap_or(person.terminal_scroll_speed).clamp(0.1, 5.0),
@@ -675,29 +681,30 @@ impl Settings {
     }
 }
 
+/// Accept one optional '#' but never a sign or a second prefix. Palette
+/// entries only allow RGB, so distinguish an explicit FF from no alpha.
+fn parse_color_value(s: &str) -> Option<(u32, Option<u8>)> {
+    let s = s.trim();
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if !matches!(h.len(), 6 | 8) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(h, 16).ok()?;
+    Some(if h.len() == 8 { (value >> 8, Some(value as u8)) } else { (value, None) })
+}
+
+fn parse_rgba(s: &str) -> Option<(Rgb, u8)> {
+    let (v, alpha) = parse_color_value(s)?;
+    Some((Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8), alpha.unwrap_or(255)))
+}
+
 pub fn parse_hex(s: &str) -> Option<Hsla> {
-    let h = s.trim().trim_start_matches('#');
-    let v = u32::from_str_radix(h, 16).ok()?;
-    let (rgb, a) = match h.len() {
-        6 => (v, 255),
-        8 => (v >> 8, v & 255),
-        _ => return None,
-    };
-    Some(
-        Rgba {
-            r: ((rgb >> 16) & 255) as f32 / 255.0,
-            g: ((rgb >> 8) & 255) as f32 / 255.0,
-            b: (rgb & 255) as f32 / 255.0,
-            a: a as f32 / 255.0,
-        }
-        .into(),
-    )
+    let (Rgb(r, g, b), a) = parse_rgba(s)?;
+    Some(Rgba { r: r as f32 / 255., g: g as f32 / 255., b: b as f32 / 255., a: a as f32 / 255. }.into())
 }
 
 pub fn rgb(s: &str) -> Rgb {
-    let h = s.trim().trim_start_matches('#');
-    let v = u32::from_str_radix(&h[..h.len().min(6)], 16).unwrap_or(0xff00ff);
-    Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    parse_rgba(s).map_or(Rgb(255, 0, 255), |(color, _)| color)
 }
 
 impl Settings {
@@ -951,7 +958,9 @@ pub fn set(s: Settings) -> bool {
         // Read the theme even when the settings are the same: its file may
         // have new colors under the same name.
         let (p, mut colors) = palette(&s.theme).unwrap_or_else(|_| (GRAPHITE.clone(), BTreeMap::new()));
-        colors.extend(s.colors.clone());
+        // Keep invalid entries in Settings for diagnostics. Do not replace
+        // the selected theme's valid token with an unusable override.
+        colors.extend(s.colors.iter().filter(|(_, value)| parse_rgba(value).is_some()).map(|(k, v)| (k.clone(), v.clone())));
         let theme = resolve(&p, &colors);
         if *c.borrow().0 == s && *c.borrow().1 == theme {
             return false;
@@ -1124,6 +1133,65 @@ mod tests {
             assert_eq!(read_updates_setting(&path), expected, "{text:?}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_semantic_highlight_hex_syntax_is_shared_with_theme_files() {
+        let mut config: serde_json::Value = serde_json::from_str(THEMES[0].1).unwrap();
+        for invalid in ["##123456", "##123456ff", "+fffff", "#+fffff", "12안34", "12345g"] {
+            assert!(parse_hex(invalid).is_none(), "{invalid:?}");
+            config["background"] = invalid.into();
+            assert!(parse_theme_file("test", &config.to_string()).is_err(), "{invalid:?}");
+        }
+        for valid in ["123aBc", "#123aBc", "  #123abc  "] {
+            assert_eq!(rgb(valid), Rgb(0x12, 0x3a, 0xbc));
+            config["background"] = valid.into();
+            assert_eq!(parse_theme_file("test", &config.to_string()).unwrap().0.background, 0x123abc);
+        }
+        for alpha in ["123abcff", "#123abc33"] {
+            assert!(parse_hex(alpha).is_some());
+            config["background"] = alpha.into();
+            assert!(parse_theme_file("test", &config.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn terminal_semantic_highlight_invalid_utf8_boundaries_keep_the_theme_defaults() {
+        let saved = get();
+        assert_eq!(parse_rgba("#12abef33"), Some((Rgb(18,171,239), 51)));
+        for invalid in ["red-빨강", "#12345한", "12345", "001122zz", "+fffff"] {
+            assert!(parse_hex(invalid).is_none());
+            assert_eq!(rgb(invalid), Rgb(255, 0, 255));
+        }
+        for key in ["working", "accent"] {
+            let person = parse_person(&serde_json::json!({"colors":{(key):"red-빨강"}}).to_string()).unwrap();
+            let settings = Settings::compose(&person, &crate::layout::Look::default(), true);
+            assert!(settings.problems().iter().any(|p| p.contains(key)));
+            set(Settings { colors: Default::default(), ..settings.clone() });
+            let fallback = theme()[key].clone();
+            set(settings);
+            assert_eq!(theme()[key], fallback);
+            assert_eq!(color(key), parse_hex(&fallback).unwrap());
+        }
+        set((*saved).clone());
+    }
+
+    #[test]
+    fn terminal_semantic_highlight_defaults_on_and_round_trips() {
+        let defaults = parse_person("{}").unwrap();
+        assert!(defaults.terminal_semantic_highlight);
+        assert!(Settings::default().terminal_semantic_highlight);
+        for enabled in [false, true] {
+            let source = serde_json::json!({"terminal_semantic_highlight": enabled});
+            let person = parse_person(&source.to_string()).unwrap();
+            let settings = Settings::compose(&person, &crate::layout::Look::default(), true);
+            assert_eq!(settings.terminal_semantic_highlight, enabled);
+            assert_eq!(serde_json::to_value(person).unwrap()["terminal_semantic_highlight"], enabled);
+            assert_eq!(serde_json::to_value(settings).unwrap()["terminal_semantic_highlight"], enabled);
+        }
+        for invalid in [r#""false""#, "1", "null"] {
+            assert!(parse_person(&format!(r#"{{"terminal_semantic_highlight":{invalid}}}"#)).is_err());
+        }
     }
 
     #[test]

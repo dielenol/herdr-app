@@ -160,6 +160,14 @@ set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
 
+- `terminal_semantic_highlight` in settings.json defaults to `true`. Agent
+  terminals mark prompts in blue. Messages starting with `<hc from=...>`
+  or `<hc reach=...>` after an optional prompt appear in muted purple.
+  In these messages, prompt blue and ANSI slots 4 and 12 (when blue)
+  also turn muted purple. Other explicit ANSI colors are preserved.
+  Use Korean line labels such as `[결정 필요]`, `[주의]` and `[완료]`
+  for decisions, warnings and summaries. Set it to `false` to disable
+  the colors, stripes and tints. Copying and alternate screens are unaffected.
 - `terminal_scrollback_lines` in settings.json controls each terminal's history
   (default 10,000 lines, clamped to 500–100,000). A layout can override it.
   The storage limit scales from 1 to 100 MB. Lowering the limit can discard

@@ -1050,6 +1050,15 @@ What's about the user, never a look:
   Option input on every layout. `"left"` / `"right"` makes only that Option
   key act as Alt; the other types characters. Changes apply immediately, including layout
   switches. Linux and Windows are unchanged.
+- `terminal_semantic_highlight` (default `true`) adds a left stripe and a
+  subtle tint in agent terminals. Your prompts are marked in blue.
+  Messages starting with `<hc from=...>` or `<hc reach=...>` after an
+  optional prompt appear in muted purple. In these messages, prompt
+  blue and ANSI slots 4 and 12 (when blue) also turn muted purple.
+  Other explicit ANSI colors are preserved. Start a line
+  with `[결정 필요]` or `[필독]` for gold, `[주의]` for coral or `[완료]` for
+  green. Alternate screens and copied text stay unchanged. Set it to
+  `false` to turn off these highlights.
 - `minimum_contrast`: terminal text contrast ratio, `1` (default) leaves
   program colors unchanged. Set it to `1.6` to enable the previous readability
   adjustment, or another number from `1` to `21`. Text below that ratio is

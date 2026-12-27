@@ -2519,7 +2519,9 @@ impl AppWindow {
         let cwd = self.cwds.get(addr).map(std::path::PathBuf::from);
         let record = self.live.get(addr);
         let to_program = record.and_then(|r| r.pointer("/labels/herdr.right-click")).and_then(Value::as_str) == Some("program");
-        view.update(cx, |v, _| {
+        let is_agent = record.and_then(|r| r.pointer("/program/agent")).and_then(Value::as_bool) == Some(true);
+        view.update(cx, |v, cx| {
+            v.set_agent(is_agent, cx);
             v.cwd = cwd;
             v.link_handlers = self.link_handlers.clone();
             v.right_click_to_program = to_program;
