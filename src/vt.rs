@@ -144,6 +144,9 @@ pub struct Cell {
     pub underline_color: Option<Rgb>,
     pub strike: bool,
     pub wide: bool,
+    /// A spacer before a wide glyph that wrapped to the next row. Unlike
+    /// an invisible glyph at the right edge, it contributes no text.
+    pub(crate) spacer_head: bool,
 }
 
 impl Cell {
@@ -225,13 +228,62 @@ pub const TRANSCRIPT_PREFIX_BYTES: usize = 96;
 pub const TRANSCRIPT_PREFIX_ROWS: usize = 16;
 pub(crate) const FENCE_LOOKAHEAD_ROWS: usize = 64;
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranscriptLine {
     pub text: String,
     pub wraps: bool,
+    /// Display columns, independent of the number of bytes in the text.
+    pub cols: u16,
+    pub used: u16,
+    pub first_word: u16,
     pub first_fg: Option<SourceColor>,
     /// The prompt glyph and the '<' of an injected tag can differ in color.
     pub tag_fg: Option<SourceColor>,
+}
+
+/// Both the live grid and scrollback supply the actual cell boundaries.
+/// A gap after the first word freezes its width, even across wide blanks.
+pub(crate) struct TranscriptRow {
+    pub line: TranscriptLine,
+    word_start: Option<u16>,
+    saw_tag: bool,
+}
+
+impl TranscriptRow {
+    pub(crate) fn new(cols: u16, wraps: bool) -> Self {
+        Self {
+            line: TranscriptLine { text: String::with_capacity(cols as usize), cols, wraps, ..Default::default() },
+            word_start: None,
+            saw_tag: false,
+        }
+    }
+
+    /// Keep one ASCII space per display column, including an invisible
+    /// wide glyph or a visible ideographic space. Never include its text.
+    pub(crate) fn blank(&mut self, wide: bool) {
+        self.line.text.push_str(if wide { "  " } else { " " });
+    }
+
+    pub(crate) fn ink(&mut self, start: u16, end: u16, ch: char, color: impl FnOnce() -> Option<SourceColor>) {
+        let line = &mut self.line;
+        let tag = ch == '<' && !self.saw_tag;
+        if line.used == 0 || tag {
+            let fg = color();
+            if line.used == 0 { line.first_fg = fg; }
+            if tag {
+                line.tag_fg = fg;
+                self.saw_tag = true;
+            }
+        }
+        line.used = end;
+        // Skip the same leading quote bars as the transcript scanner.
+        if ch != '│' || self.word_start.is_some() {
+            let first = *self.word_start.get_or_insert(start);
+            if start - first == line.first_word {
+                line.first_word = end - first;
+            }
+        }
+    }
 }
 
 pub struct History {
@@ -1105,6 +1157,12 @@ impl Vt {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn captured_scrollback(&self) -> Scrollback<'_> {
+        let history = self.shared.history_cache.latest.as_ref().unwrap();
+        Scrollback { term: self.term, cols: history.cols, palette: &history.palette }
+    }
+
     /// Ghostty prunes complete history pages immediately when limits shrink.
     /// Keep the active terminal and its image storage, selection and search.
     pub fn set_scrollback_lines(&mut self, lines: u32) {
@@ -1594,6 +1652,7 @@ impl Vt {
                     return None;
                 }
                 cell.wide = wide == GHOSTTY_CELL_WIDE_WIDE;
+                cell.spacer_head = wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
                 if wide != GHOSTTY_CELL_WIDE_SPACER_TAIL && wide != GHOSTTY_CELL_WIDE_SPACER_HEAD {
                     let text = cell_grapheme(&r);
                     if !text.is_empty() && !text.starts_with('\u{10eeee}') {
@@ -2337,6 +2396,7 @@ impl Vt {
                 underline_color,
                 strike: style.strikethrough,
                 wide: wide == GHOSTTY_CELL_WIDE_WIDE,
+                spacer_head: wide == GHOSTTY_CELL_WIDE_SPACER_HEAD,
             }
         }
     }
@@ -2723,11 +2783,7 @@ fn transcript_line(term: GhosttyTerminal, y: u32, cols: u16, palette: &[Rgb; 256
 fn read_transcript_line(term: GhosttyTerminal, y: u32, cols: u16, palette: &[Rgb; 256], needs_rest: Option<fn(char) -> bool>) -> Option<TranscriptLine> {
     let mut r = checked_row(term, GHOSTTY_POINT_TAG_SCREEN, cols, y)?;
     let wraps = checked_wraps(&r)?;
-    let mut text = String::with_capacity(cols as usize);
-    let mut first_fg = None;
-    let mut tag_fg = None;
-    let mut leading = true;
-    let mut saw_tag = false;
+    let mut row = TranscriptRow::new(cols, wraps);
     let mut x = 0;
     while x < cols {
         r.x = x;
@@ -2741,12 +2797,13 @@ fn read_transcript_line(term: GhosttyTerminal, y: u32, cols: u16, palette: &[Rgb
                 return None;
             }
         }
-        x = x.saturating_add(if width == GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 });
+        let wide = width == GHOSTTY_CELL_WIDE_WIDE;
+        x = x.saturating_add(if wide { 2 } else { 1 });
         if matches!(width, GHOSTTY_CELL_WIDE_SPACER_HEAD | GHOSTTY_CELL_WIDE_SPACER_TAIL) {
             continue;
         }
         let ch = match char::from_u32(codepoint) {
-            None | Some('\0' | '\u{10eeee}') => { text.push(' '); continue; }
+            None | Some('\0' | '\u{10eeee}') => { row.blank(wide); continue; }
             Some(c) => c,
         };
         let mut tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
@@ -2754,31 +2811,27 @@ fn read_transcript_line(term: GhosttyTerminal, y: u32, cols: u16, palette: &[Rgb
             return None;
         }
         let cluster = if tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME { Some(checked_grapheme(&r)?) } else { None };
-        if !ch.is_whitespace() || cluster.is_some() {
-            let mut style = GhosttyStyle { size: std::mem::size_of::<GhosttyStyle>(), ..Default::default() };
-            if unsafe { ghostty_grid_ref_style(&r, &mut style) } != GHOSTTY_SUCCESS { return None; }
-            if style.invisible {
-                text.push(' ');
-                continue;
-            }
-            if ch == '<' && !saw_tag {
-                tag_fg = source_color(&style, palette);
-                saw_tag = true;
-            }
-            if leading {
-                first_fg = source_color(&style, palette);
-                leading = false;
-                // The caller can skip the tail of a complete ordinary line
-                // after reading its indentation and first visible color.
-                if !wraps && needs_rest.is_some_and(|keep| !keep(ch)) {
-                    text.push(ch);
-                    break;
-                }
-            }
+        if ch.is_whitespace() && cluster.as_ref().is_none_or(|s| s.trim().is_empty()) {
+            row.blank(wide);
+            continue;
         }
-        if let Some(cluster) = cluster { text.push_str(&cluster); } else { text.push(ch); }
+        let mut style = GhosttyStyle { size: std::mem::size_of::<GhosttyStyle>(), ..Default::default() };
+        if unsafe { ghostty_grid_ref_style(&r, &mut style) } != GHOSTTY_SUCCESS { return None; }
+        if style.invisible {
+            row.blank(wide);
+            continue;
+        }
+        let first = row.line.used == 0;
+        row.ink(r.x, x, ch, || source_color(&style, palette));
+        // Only complete, nonstructural rows in states that don't need
+        // widths may stop at the first visible cell.
+        if first && !wraps && cluster.is_none() && needs_rest.is_some_and(|keep| !keep(ch)) {
+            row.line.text.push(ch);
+            break;
+        }
+        if let Some(cluster) = cluster { row.line.text.push_str(&cluster); } else { row.line.text.push(ch); }
     }
-    Some(TranscriptLine { text, wraps, first_fg, tag_fg })
+    Some(row.line)
 }
 
 fn row_wraps(reference: &GhosttyGridRef) -> bool {

@@ -21,24 +21,127 @@ enum Kind {
     Summary,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Block {
     #[default]
     None,
     User(Message),
     Injected(Injection),
+    // An otherwise ordinary bullet can precede Claude's output marker.
+    Bullet {
+        indent: usize,
+    },
     Tool {
         indent: usize,
         blank: bool,
+        body: bool,
+        header: Option<ToolHeader>,
+        fence: Option<Fence>,
+    },
+    Header {
+        kind: Kind,
+        indent: usize,
+        prev: LineEnd,
     },
     Decision {
         blank: bool,
         intro: u8,
         indent: usize,
+        item_indent: usize,
+        prev: LineEnd,
     },
 }
 
-#[derive(Clone, Copy)]
+impl Block {
+    fn end_header(&mut self) {
+        if let Self::Header { kind, indent, .. } = *self {
+            // Explicit decision tags allow two introductory lines after
+            // the entire title, even if a code block intervenes.
+            *self = if kind == Kind::Decision {
+                Self::Decision {
+                    blank: false,
+                    intro: 2,
+                    indent,
+                    item_indent: indent,
+                    prev: LineEnd::default(),
+                }
+            } else {
+                Self::None
+            };
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LineEnd {
+    used: u16,
+    cols: u16,
+}
+
+impl LineEnd {
+    // agy leaves a small margin and breaks at a word boundary with CRLF.
+    fn word_wrapped(self, next_first_word: u16) -> bool {
+        let margin = (self.cols / 16).min(4);
+        self.cols >= 20
+            && self.used > 0
+            && next_first_word > 0
+            && u32::from(self.used) + 1 + u32::from(next_first_word) + u32::from(margin)
+                > u32::from(self.cols)
+    }
+}
+
+// agy can wrap a collapsed command, including the hint itself, with CRLF.
+// Keep only the preceding width and how much of the hint ends that line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ToolHeader {
+    end: LineEnd,
+    hint_prefix: u8,
+}
+
+impl ToolHeader {
+    const HINT: &str = "(ctrl+o to expand)";
+
+    fn pending(text: &str, end: LineEnd) -> Option<Self> {
+        let text = text.trim_end();
+        if text.ends_with(Self::HINT) {
+            return None;
+        }
+        let hint_prefix = text
+            .rfind('(')
+            .map(|i| &text[i..])
+            .filter(|suffix| Self::HINT.starts_with(suffix))
+            .map_or(0, |suffix| suffix.len() as u8);
+        Some(Self { end, hint_prefix })
+    }
+
+    fn completes_hint(self, text: &str) -> bool {
+        self.hint_prefix != 0
+            && text.trim_end() == Self::HINT[self.hint_prefix as usize..].trim_start()
+    }
+}
+
+fn markdown_heading(text: &str) -> bool {
+    let rest = text.trim_start_matches('#');
+    (1..=6).contains(&(text.len() - rest.len()))
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+fn inline_link(text: &str) -> bool {
+    text.starts_with('[')
+        && text
+            .split_once(']')
+            .is_some_and(|(_, rest)| rest.starts_with('('))
+}
+
+fn horizontal_rule(text: &str) -> bool {
+    let text = text.trim();
+    let Some(marker @ ('─' | '━' | '═' | '-' | '=' | '*' | '_')) = text.chars().next() else {
+        return false;
+    };
+    text.len() >= 3 * marker.len_utf8() && text.chars().all(|ch| ch == marker)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Message {
     indent: usize,
     color: Option<SourceColor>,
@@ -50,7 +153,7 @@ impl Message {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Fence {
     marker: char,
     length: usize,
@@ -83,7 +186,7 @@ impl Fence {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Scanner {
     block: Block,
     rows: usize,
@@ -91,6 +194,8 @@ struct Scanner {
     // A tag (including </hc>) can straddle a wrap or the viewport boundary.
     partial: String,
     wrapped: usize,
+    first_word: u16,
+    end: LineEnd,
     first_fg: Option<SourceColor>,
     saw_tag: bool,
     tag_fg: Option<SourceColor>,
@@ -185,6 +290,11 @@ fn tool_log(text: &str) -> bool {
         }
         "Edited" | "Updated" | "Created" | "Deleted" => {
             next.is_none() || count && next.is_some_and(objects)
+                // Codex also names a single file followed by a diffstat.
+                || action == "Edited" && rest.strip_suffix(')')
+                    .and_then(|s| s.rsplit_once(" (+"))
+                    .and_then(|(_, stat)| stat.split_once(" -"))
+                    .is_some_and(|(added, removed)| added.parse::<u32>().is_ok() && removed.parse::<u32>().is_ok())
         }
         "Called" => {
             next.is_none()
@@ -290,6 +400,8 @@ fn structural_start(ch: char) -> bool {
             | '•'
             | '●'
             | '⏺'
+            | '⎿'
+            | '└'
             | '│'
             | '['
             | '#'
@@ -309,9 +421,29 @@ fn content(text: &str) -> &str {
     list_body(trimmed).unwrap_or(trimmed)
 }
 
+fn tool_fence_text(plain: &str, diff: bool) -> &str {
+    let plain = plain.trim_start();
+    let marker = |ch| matches!(ch, '⎿' | '└') || diff && matches!(ch, '+' | '-');
+    content(plain.strip_prefix(marker).unwrap_or(plain))
+}
+
+fn update_tool_fence(fence: &mut Option<Fence>, text: &str) {
+    if fence.is_some_and(|open| open.closes(text)) {
+        *fence = None;
+    } else if fence.is_none() {
+        *fence = Fence::parse(text);
+    }
+}
+
+// Both VT readers emit one ASCII space per blank display column, including
+// both columns of a hidden wide glyph. A wrap spacer contributes nothing.
+fn leading_columns(text: &str) -> usize {
+    text.chars().take_while(|c| c.is_whitespace()).count()
+}
+
 /// An injection owns its own code context. It must not open or close a
 /// fence in the surrounding transcript, even if its end tag is missing.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Injection {
     message: Message,
     fence: Option<Fence>,
@@ -429,13 +561,13 @@ impl Injection {
             || prompt(start).is_some()
             || label(start).is_some()
             || self.message.color.is_some() && self.message.color != fg;
-        if !new_turn || first.len() - start.len() > self.message.indent {
+        if !new_turn || leading_columns(&first) > self.message.indent {
             return false;
         }
         let mut independent = false;
         for (line, _) in std::iter::once((first, fg)).chain(lines) {
             let plain = line.trim_start();
-            let nested = line.len() - plain.len() > self.message.indent;
+            let nested = leading_columns(&line) > self.message.indent;
             let text = content(self.unquote(plain, nested));
             if let Some(tail) = fence.closing_tail(text) {
                 // A matching fence with a tag belongs to this injection.
@@ -514,7 +646,7 @@ impl Scanner {
         mut ahead: impl Iterator<Item = impl Borrow<vt::TranscriptLine>>,
     ) -> Kind {
         let plain = text.trim_start();
-        let indent = text.len() - plain.len();
+        let indent = leading_columns(text);
         let current = Message { indent, color: fg };
         // agy renders quote bars as cells. Don't count them as tool-output
         // indentation, but match labels and list items inside the quote.
@@ -531,25 +663,79 @@ impl Scanner {
         // injected message to the surrounding conversation.
         let owns_delimiter =
             matches!(self.block, Block::Injected(i) if i.fence.is_some() || i.prefix > 0);
-        if self.rows > MAX_ROWS && !owns_delimiter && !matches!(self.block, Block::Tool { .. })
-            || matches!(self.block, Block::Decision { .. }) && self.rows > MAX_DECISION_ROWS
+        if self.rows > MAX_ROWS
+            && !owns_delimiter
+            && !matches!(self.block, Block::Tool { .. } | Block::Bullet { .. })
+            || matches!(
+                self.block,
+                Block::Decision { .. }
+                    | Block::Header {
+                        kind: Kind::Decision,
+                        ..
+                    }
+            ) && self.rows > MAX_DECISION_ROWS
         {
             self.block = Block::None;
+        }
+        if let Block::Bullet { indent } = self.block {
+            self.block = Block::None;
+            if plain.starts_with('⎿') {
+                let mut fence = None;
+                update_tool_fence(&mut fence, tool_fence_text(plain, false));
+                self.block = Block::Tool {
+                    indent,
+                    blank: false,
+                    body: true,
+                    header: None,
+                    fence,
+                };
+                return Kind::Plain;
+            }
         }
         if let Block::Tool {
             indent: base,
             ref mut blank,
+            ref mut body,
+            ref mut header,
+            ref mut fence,
         } = self.block
         {
-            // After a blank, only indentation ties a line to tool output.
-            // A flush-left quote may be the agent's next response.
+            if plain.is_empty() {
+                *blank = true;
+                *header = None;
+                return Kind::Plain;
+            }
             let diff = plain.starts_with(['+', '-'])
                 && matches!(fg.and_then(|c| c.index), Some(1 | 2 | 9 | 10));
-            if plain.is_empty()
-                || indent > base
-                || !*blank && (plain.starts_with(['│', '⎿']) || diff)
-            {
-                *blank = plain.is_empty();
+            let marker = plain.starts_with(['⎿', '└']) || diff;
+            let quote = plain.starts_with('│');
+            // Treat wrapped lines as output until a collapse hint proves
+            // they were part of the command. A gap or marker ends the run.
+            if let Some(previous) = header.take().filter(|previous| {
+                indent > base
+                    && !marker
+                    && !quote
+                    && previous.end.word_wrapped(self.first_word)
+                    && Fence::parse(content(plain)).is_none()
+            }) {
+                let next = ToolHeader::pending(plain, self.end);
+                if next.is_none() || previous.completes_hint(plain) {
+                    *body = false;
+                    return Kind::Plain;
+                }
+                *header = next;
+            }
+            // A same-indent quote resumes after a gap only inside an
+            // output fence. Never let that fence own an unquoted reply.
+            let output = if *blank && !*body {
+                marker || indent > base && quote
+            } else {
+                indent > base || marker || quote && (!*blank || fence.is_some())
+            };
+            if output {
+                update_tool_fence(fence, tool_fence_text(plain, diff));
+                *body = true;
+                *blank = false;
                 return Kind::Plain;
             }
             self.block = Block::None;
@@ -577,6 +763,11 @@ impl Scanner {
             return Kind::Plain;
         }
         if let Some(fence) = Fence::parse(fence_text) {
+            // No word wrap can cross a code block.
+            self.block.end_header();
+            if let Block::Decision { prev, .. } = &mut self.block {
+                *prev = LineEnd::default();
+            }
             let tail = fence_text[fence.length..].trim();
             if Fence::ends_message(tail) {
                 return Kind::Plain;
@@ -590,11 +781,7 @@ impl Scanner {
             return Kind::Plain;
         }
 
-        let log = tool_log(trimmed)
-            || after_bullet(trimmed).is_some()
-                && ahead
-                    .next()
-                    .is_some_and(|line| line.borrow().text.trim_start().starts_with('⎿'));
+        let log = tool_log(trimmed);
         let heading = body
             .trim_start_matches('#')
             .trim_start()
@@ -633,6 +820,9 @@ impl Scanner {
             self.block = Block::Tool {
                 indent,
                 blank: false,
+                body: false,
+                header: ToolHeader::pending(plain, self.end),
+                fence: None,
             };
             self.rows = height;
             return Kind::Plain;
@@ -643,13 +833,26 @@ impl Scanner {
             }
         }
         if let Some(kind) = kind {
-            self.block = if kind == Kind::Decision {
-                // Only explicit tags can introduce a couple of short prose
-                // lines. Legacy headings must lead directly into options.
+            let tagged = heading.starts_with('[');
+            // If the VT split only the tag itself, its short tail isn't
+            // evidence that the following introduction belongs to a title.
+            let split_tag = height > 1
+                && heading
+                    .split_once(']')
+                    .is_some_and(|(_, tail)| tail.trim().is_empty());
+            self.block = if kind == Kind::Decision && (!tagged || split_tag) {
                 Block::Decision {
                     blank: false,
-                    intro: if heading.starts_with('[') { 2 } else { 0 },
+                    intro: if tagged { 2 } else { 0 },
                     indent,
+                    item_indent: indent,
+                    prev: LineEnd::default(),
+                }
+            } else if tagged {
+                Block::Header {
+                    kind,
+                    indent,
+                    prev: self.end,
                 }
             } else {
                 Block::None
@@ -657,10 +860,38 @@ impl Scanner {
             self.rows = height;
             return kind;
         }
+        if matches!(self.block, Block::Decision { .. } | Block::Header { .. })
+            && horizontal_rule(trimmed)
+        {
+            self.block = Block::None;
+            return Kind::Plain;
+        }
         if !log
-            && !body.starts_with(['#', '['])
+            && !markdown_heading(body)
+            && !trimmed.starts_with(['⏺', '●'])
             && !(indent == 0 && after_bullet(trimmed).is_some())
         {
+            let bracketed = body.starts_with('[');
+            if let Block::Header {
+                kind,
+                indent: base,
+                prev,
+            } = self.block
+            {
+                if (!bracketed || inline_link(body))
+                    && item.is_none()
+                    && indent == base
+                    && prev.word_wrapped(self.first_word)
+                {
+                    self.block = Block::Header {
+                        kind,
+                        indent,
+                        prev: self.end,
+                    };
+                    return kind;
+                }
+                self.block.end_header();
+            }
             match self.block {
                 Block::Decision { ref mut blank, .. } if !*blank && trimmed.is_empty() => {
                     *blank = true;
@@ -669,14 +900,31 @@ impl Scanner {
                 Block::Decision {
                     intro,
                     indent: base,
-                    ..
+                    item_indent,
+                    blank,
+                    prev,
                 } if !trimmed.is_empty() => {
                     let option = item.is_some() || indent > base;
-                    if option || intro > 0 && trimmed.trim_end().chars().count() <= 100 {
+                    let wrapped =
+                        !blank && indent == item_indent && prev.word_wrapped(self.first_word);
+                    let choice = if bracketed {
+                        wrapped && inline_link(body)
+                    } else {
+                        option || wrapped || intro > 0 && trimmed.trim_end().chars().count() <= 100
+                    };
+                    if choice {
                         self.block = Block::Decision {
                             blank: false,
-                            intro: if option { 0 } else { intro - 1 },
+                            intro: if option {
+                                0
+                            } else if wrapped {
+                                intro
+                            } else {
+                                intro - 1
+                            },
                             indent: base,
+                            item_indent: indent,
+                            prev: self.end,
                         };
                         return Kind::Choice;
                     }
@@ -684,14 +932,26 @@ impl Scanner {
                 _ => {}
             }
         }
-        self.block = Block::None;
+        // Decide on the next row, not by peeking below the viewport.
+        // A normal list item inside a decision already returned Choice.
+        self.block = if after_bullet(trimmed).is_some() {
+            self.rows = height;
+            Block::Bullet { indent }
+        } else {
+            Block::None
+        };
         Kind::Plain
     }
 
     fn append(&mut self, line: &vt::TranscriptLine) {
         if self.wrapped == 0 {
             self.first_fg = line.first_fg;
+            self.first_word = line.first_word;
         }
+        self.end = LineEnd {
+            used: line.used,
+            cols: line.cols,
+        };
         if !self.saw_tag && line.text.contains('<') {
             self.saw_tag = true;
             self.tag_fg = line.tag_fg;
@@ -705,6 +965,8 @@ impl Scanner {
         let height = std::mem::take(&mut self.wrapped);
         let fg = self.first_fg.take();
         let kind = self.line(&text, fg, height, ahead);
+        self.first_word = 0;
+        self.end = LineEnd::default();
         self.saw_tag = false;
         self.tag_fg = None;
         text.clear();
@@ -807,9 +1069,20 @@ impl Checkpoint {
         let (first, mut scanner) = table.resume(row, previous);
         for y in first..row {
             // Indentation and the original first ink suffice for ordinary
-            // text. Read injections, wrapped lines and structural rows whole.
+            // text. Wrap detection also needs the full widths of ordinary
+            // rows following a tag or a choice. A tool continuation can
+            // have a collapse hint at the very end of the line.
             let brief = scanner.wrapped == 0
-                && !matches!(scanner.block, Block::Injected(_) | Block::Decision { .. });
+                && !matches!(
+                    scanner.block,
+                    Block::Injected(_)
+                        | Block::Decision { .. }
+                        | Block::Header { .. }
+                        | Block::Tool {
+                            header: Some(_),
+                            ..
+                        }
+                );
             let line = if brief {
                 source.prefix(y, structural_start)?
             } else {
@@ -817,8 +1090,7 @@ impl Checkpoint {
             };
             scanner.append(&line);
             if !line.wraps {
-                // The scanner only consults this iterator for a tool's next
-                // output marker or a broken injection inside example code.
+                // Only a broken injection inside example code needs lookahead.
                 scanner.finish((y + 1..).map_while(|next| source.line(next)));
             }
             table.record(y + 1, &mut scanner);
@@ -845,34 +1117,28 @@ impl Checkpoint {
 }
 
 fn visible_line(row: &[Cell], wraps: bool) -> vt::TranscriptLine {
-    let mut line = vt::TranscriptLine {
-        text: String::with_capacity(row.len()),
-        wraps,
-        ..Default::default()
-    };
-    let mut first = true;
-    let mut tag = false;
+    let mut decoded = vt::TranscriptRow::new(row.len() as u16, wraps);
     let mut x = 0;
     while x < row.len() {
         let cell = &row[x];
+        let start = x;
         x += if cell.wide { 2 } else { 1 };
-        if cell.text.is_empty() {
-            if !wraps || x < row.len() {
-                line.text.push(' ');
-            }
+        if cell.spacer_head {
+            continue;
+        }
+        if let Some(ch) = cell
+            .text
+            .chars()
+            .next()
+            .filter(|ch| !ch.is_whitespace() || !cell.text.trim().is_empty())
+        {
+            decoded.ink(start as u16, x as u16, ch, || cell.source_fg);
+            decoded.line.text.push_str(&cell.text);
         } else {
-            if first && !cell.text.trim().is_empty() {
-                first = false;
-                line.first_fg = cell.source_fg;
-            }
-            if !tag && cell.text.starts_with('<') {
-                tag = true;
-                line.tag_fg = cell.source_fg;
-            }
-            line.text.push_str(&cell.text);
+            decoded.blank(cell.wide);
         }
     }
-    line
+    decoded.line
 }
 
 struct Classified {
@@ -1451,14 +1717,8 @@ mod tests {
             "• Worked on this yesterday.",
         ] {
             assert_eq!(
-                classify(&[
-                    text,
-                    "",
-                    "  [결정 필요] 실행?",
-                    "  1. 승인",
-                    "  [주의] 위험"
-                ]),
-                [Plain, Plain, Decision, Choice, Warning],
+                classify(&[text, "  [결정 필요] 실행?", "  1. 승인", "  [주의] 위험"]),
+                [Plain, Decision, Choice, Warning],
                 "{text}"
             );
         }
@@ -1475,8 +1735,20 @@ mod tests {
             "● Read",
         ] {
             assert_eq!(
-                classify(&[text, "", "  [결정 필요] 예시", "[주의] 실제"]),
-                [Plain, Plain, Plain, Warning],
+                classify(&[text, "  [결정 필요] 예시", "[주의] 실제"]),
+                [Plain, Plain, Warning],
+                "{text}"
+            );
+            assert_eq!(
+                classify(&[
+                    text,
+                    "",
+                    "  [보류] 응답",
+                    "  [결정 필요] 실행?",
+                    "  1. 승인",
+                    "  [주의] 위험"
+                ]),
+                [Plain, Plain, Warning, Decision, Choice, Warning],
                 "{text}"
             );
         }
@@ -1520,6 +1792,829 @@ mod tests {
                 [Plain, Plain, Decision, Choice, Choice, Choice]
             );
         }
+    }
+
+    // A fresh highlighter still uses the checkpoint prefix optimization.
+    // Compare the entire state at each row against unabridged VT reads too.
+    fn check_checkpoint_replay(vt: &mut Vt) {
+        let (frame, transcript) = vt.captured_frame();
+        let transcript = transcript.unwrap();
+        let source = vt.captured_scrollback();
+        let mut full = Scanner::default();
+        let mut table = CheckpointTable::default();
+        let mut previous = None;
+        for y in 0..transcript.above.top + frame.rows.len() as u32 {
+            let line = source.line(y).unwrap();
+            if let Some(i) = y.checked_sub(transcript.above.top) {
+                let i = i as usize;
+                assert_eq!(visible_line(&frame.rows[i], transcript.wraps[i]), line);
+            }
+            full.append(&line);
+            if !line.wraps {
+                full.finish((y + 1..).map_while(|row| source.line(row)));
+            }
+            let cached =
+                Checkpoint::capture(&source, y + 1, previous.as_ref(), &mut table).unwrap();
+            assert_eq!(cached.scanner, full, "after physical row {y}");
+            previous = Some(cached);
+        }
+    }
+
+    // agy writes real CRLFs, with the same margin on both sides of a wrap.
+    // Compare a whole frame with each smaller viewport as the text moves
+    // through scrollback, including a new capture with no cached history.
+    fn check_agy(cols: u16, rows: &[(&str, Kind)]) {
+        let text = rows.iter().map(|r| r.0).collect::<Vec<_>>().join("\r\n");
+        let expected: Vec<_> = rows.iter().map(|r| r.1).collect();
+        let mut vt = agent_vt(cols, rows.len() as u16);
+        vt.write(text.as_bytes());
+        let context = vt.captured_frame().1.unwrap();
+        assert_eq!(context.above.top, 0);
+        assert!(!context.wraps.contains(&true));
+        check_cached(&mut vt, &mut Highlighter::default(), &expected);
+
+        let mut vt = agent_vt(cols, 3);
+        let start = CHECKPOINT_STEP as usize + MAX_ROWS - 2;
+        vt.write(&b"ordinary text\r\n".repeat(start));
+        vt.write(text.as_bytes());
+        check_checkpoint_replay(&mut vt);
+        let mut h = Highlighter::default();
+        for (i, window) in expected.windows(3).enumerate() {
+            vt.scroll_to_row(start + i);
+            check_cached(&mut vt, &mut h, window);
+        }
+    }
+
+    fn check_scroll_both_ways(cols: u16, text: &str, expected: &[Kind]) {
+        let mut vt = agent_vt(cols, 3);
+        vt.write(text.as_bytes());
+        let bottom = expected.len() - 3;
+        assert_eq!(vt.viewport_top_screen_row(), Some(bottom as u32));
+        let mut h = Highlighter::default();
+        for top in (0..=bottom).chain((0..bottom).rev()) {
+            vt.scroll_to_row(top);
+            assert_eq!(scan(&mut vt, &mut h), &expected[top..top + 3], "top {top}");
+            check_checkpoint_replay(&mut vt);
+        }
+        for (top, window) in expected.windows(3).enumerate() {
+            vt.scroll_to_row(top);
+            vt.invalidate_history();
+            assert_eq!(
+                scan(&mut vt, &mut Highlighter::default()),
+                window,
+                "cold top {top}"
+            );
+        }
+    }
+
+    fn check_fence_boundary(rows: &[(&str, Kind)]) {
+        check_agy(80, rows);
+        // Leave the entire example behind two checkpoint boundaries.
+        let mut vt = agent_vt(80, 4);
+        for (line, _) in rows {
+            vt.write(line.as_bytes());
+            vt.write(b"\r\n");
+        }
+        vt.write(&b"line\r\n".repeat(520));
+        vt.write(
+            "• [완료] 실제\r\n› 직접 입력\r\n> <hc from=x>자동</hc>\r\n[주의] 실제".as_bytes(),
+        );
+        check_cached(
+            &mut vt,
+            &mut Highlighter::default(),
+            &[Summary, UserPrompt, AutoInjected, Warning],
+        );
+    }
+
+    #[test]
+    fn quoted_fence_keeps_outdented_reply_examples_until_its_close() {
+        check_fence_boundary(&[
+            ("  [필독] 예시", Decision),
+            ("  │ ```text", Plain),
+            ("• [완료] 예시", Plain),
+            ("  │ ```", Plain),
+            ("  1. 지금", Choice),
+            ("  2. 나중에", Choice),
+            ("› 직접 입력", UserPrompt),
+            ("> <hc from=x>자동</hc>", AutoInjected),
+            ("[주의] 실제", Warning),
+        ]);
+    }
+
+    #[test]
+    fn indented_quotes_resume_tool_output_after_a_gap() {
+        for (quote, reply, kind) in [
+            ("  │ [필독] 예시", "[필독] 실제", Decision),
+            ("  │ [주의] 예시", "• [완료] 실제", Summary),
+        ] {
+            check_fence_boundary(&[
+                ("• Ran cat task.txt", Plain),
+                ("", Plain),
+                (quote, Plain),
+                ("│ ```sh", Plain),
+                ("› 직접 입력", UserPrompt),
+                ("> <hc from=x>자동</hc>", AutoInjected),
+                (reply, kind),
+            ]);
+        }
+        for tool in ["● Ran (git diff)", "● Edited 1 file (main.js)"] {
+            for (reply, kind) in [
+                ("  [보류] 실제", Warning),
+                ("  [차단] 실제", Warning),
+                ("  • [바로 실행 가능] 실제", Summary),
+                ("  [결정 필요] 실제", Decision),
+            ] {
+                assert_eq!(classify(&[tool, "", reply]), [Plain, Plain, kind]);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_output_markers_at_tool_indent_survive_gaps() {
+        check_fence_boundary(&[
+            ("• Ran git diff", Plain),
+            ("", Plain),
+            ("\x1b[32m+ [완료] 예시\x1b[0m", Plain),
+            ("", Plain),
+            ("\x1b[31m- [주의] 예시\x1b[0m", Plain),
+            ("\x1b[32m+ ```sh\x1b[0m", Plain),
+            ("• [완료] 실제", Summary),
+            ("› 직접 입력", UserPrompt),
+            ("> <hc from=x>자동</hc>", AutoInjected),
+            ("[필독] 실제", Decision),
+        ]);
+        for marker in ["└ file2", "⎿ file2"] {
+            check_fence_boundary(&[
+                ("• Edited 2 files (+9 -2)", Plain),
+                ("  └ file1", Plain),
+                ("", Plain),
+                (marker, Plain),
+                ("  [결정 필요] 예시", Plain),
+                ("  ```sh", Plain),
+                ("• [완료] 실제", Summary),
+            ]);
+        }
+    }
+
+    #[test]
+    fn output_markers_after_empty_tool_headers_own_example_fences() {
+        for marker in [
+            "  ⎿  output",
+            "  └ file",
+            "  \x1b[32m+ [완료] 추가\x1b[0m",
+            "\x1b[31m- [주의] 삭제\x1b[0m",
+        ] {
+            let mut vt = agent_vt(174, 4);
+            vt.write(
+                format!("⏺ Bash(cat task.md)\r\n\r\n{marker}\r\n  [결정 필요] 예시\r\n  ```sh\r\n")
+                    .as_bytes(),
+            );
+            vt.write(&b"line\r\n".repeat(500));
+            vt.write(
+                "• [완료] 실제\r\n› 사용자가 입력\r\n> <hc from=x>문장</hc>\r\n[결정 필요] 실제"
+                    .as_bytes(),
+            );
+            let mut h = Highlighter::default();
+            let tail = [Summary, UserPrompt, AutoInjected, Decision];
+            check_cached(&mut vt, &mut h, &tail);
+            vt.scroll_to_row(1);
+            check_cached(&mut vt, &mut h, &[Plain; 4]);
+            vt.scroll_to_bottom();
+            check_cached(&mut vt, &mut h, &tail);
+        }
+    }
+
+    #[test]
+    fn decision_tree_rows_and_claude_markers_are_viewport_independent() {
+        for marker in ["└", "⎿"] {
+            check_scroll_both_ways(64,
+                &format!("intro\r\n  [결정 필요] 어떤 경로?\r\n  • 첫 번째 폴더\r\n    {marker} src\r\n  2. 두 번째 폴더"),
+                &[Plain, Decision, Choice, Choice, Choice]);
+        }
+        check_scroll_both_ways(
+            64,
+            "• 프로젝트 구조\r\n  └ src\r\n\r\n  [결정 필요] 실행?",
+            &[Plain, Plain, Plain, Decision],
+        );
+        check_scroll_both_ways(
+            64,
+            "intro\r\nabc\r\n⏺ Custom\r\n  ⎿  output\r\n  [결정 필요] 예시\r\n[완료]",
+            &[Plain, Plain, Plain, Plain, Plain, Summary],
+        );
+        for tool in [
+            "• Edited src/core/combat.gd (+6 -3)",
+            "• Edited 2 files (+9 -2)",
+        ] {
+            assert!(tool_log(tool));
+            check_scroll_both_ways(
+                64,
+                &format!(
+                    "intro\r\nabc\r\n{tool}\r\n  └ file1\r\n\r\n  [보류] 예시\r\n• [완료] 실제"
+                ),
+                &[Plain, Plain, Plain, Plain, Plain, Plain, Summary],
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tools_under_decisions_keep_their_output_marker() {
+        for bullet in ["⏺", "●"] {
+            for gap in ["", "\r\n"] {
+                let text = format!(
+                    "  [결정 필요] 선택\r\n{gap}  {bullet} Custom\r\n    ⎿  ```sh\r\n       echo 1\r\n       ```"
+                );
+                let mut expected = vec![Plain; text.lines().count()];
+                expected[0] = Decision;
+                check_scroll_both_ways(80, &text, &expected);
+                check_tool_reply(80, &text);
+            }
+        }
+        assert_eq!(
+            classify(&["  [결정 필요] 선택", "  ⏺ [주의] 위험", "  ● [완료] 실제"]),
+            [Decision, Warning, Summary]
+        );
+        for bullet in ["•", "◦", "-", "*", "+", "1."] {
+            assert_eq!(
+                classify(&["  [결정 필요] 선택", &format!("  {bullet} A")]),
+                [Decision, Choice]
+            );
+        }
+    }
+
+    // Check the last four output rows and the reply both immediately and
+    // after the example has moved past one or two history checkpoints.
+    fn check_tool_reply(cols: u16, text: &str) {
+        for gap in [0, 260, 520] {
+            let mut vt = agent_vt(cols, 4);
+            vt.write(text.as_bytes());
+            let mut h = Highlighter::default();
+            check_cached(&mut vt, &mut h, &[Plain; 4]);
+            vt.write(&b"\r\nline".repeat(gap));
+            vt.write(
+                "\r\n• [완료] 실제\r\n› 직접 입력\r\n> <hc from=x>자동</hc>\r\n[결정 필요] 실행?"
+                    .as_bytes(),
+            );
+            check_cached(
+                &mut vt,
+                &mut h,
+                &[Summary, UserPrompt, AutoInjected, Decision],
+            );
+        }
+    }
+
+    #[test]
+    fn collapse_hints_in_output_require_a_wrapped_command() {
+        for cols in [174, 212] {
+            check_tool_reply(
+                cols,
+                "• Ran cat transcript.txt\r\n  ```text (ctrl+o to expand)\r\n\r\n  sample\r\n  ```",
+            );
+            check_tool_reply(
+                cols,
+                "• Ran cat transcript.txt\r\n  sample log (ctrl+o to expand)\r\n\r\n  [필독] 예시",
+            );
+            // Even at a word-wrap boundary, a fence starts output.
+            let head = format!("• Ran cat {}", "a".repeat(usize::from(cols) - 13));
+            check_tool_reply(
+                cols,
+                &format!("{head}\r\n  ```text (ctrl+o to expand)\r\n\r\n  [필독] 예시\r\n  ```"),
+            );
+        }
+    }
+
+    #[test]
+    fn first_tool_output_marker_survives_a_long_logical_line() {
+        for cols in [174, 212] {
+            for height in [119, 120, 121, 280] {
+                let value = "a".repeat((height - 1) * usize::from(cols) + 3);
+                check_tool_reply(
+                    cols,
+                    &format!(
+                        "⏺ Custom\r\n  ⎿  {{\"value\":\"{value}\"}}\r\n  [필독] 예시\r\n  ```sh"
+                    ),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_tool_fences_survive_gaps_at_the_tool_indent() {
+        for text in [
+            "• Ran cat example.md\r\n│ ```sh\r\n│ echo 1\r\n\r\n│ ```",
+            "⏺ Custom\r\n  ⎿  output\r\n│ ```sh\r\n\r\n│ ```",
+            "• Ran cat example.md\r\n│ ```sh\r\n\r\n│ echo 2\r\n│ ```",
+        ] {
+            check_tool_reply(80, text);
+        }
+        check_agy(
+            80,
+            &[
+                ("• Ran cat example.md", Plain),
+                ("│ ~~~~sh", Plain),
+                ("│ ~~~", Plain),
+                ("│ ```", Plain),
+                ("", Plain),
+                ("│ [필독] 예시", Plain),
+                ("│ ~~~~", Plain),
+                ("", Plain),
+                ("│ [결정 필요] 실제", Decision),
+            ],
+        );
+    }
+
+    #[test]
+    fn marked_tool_fences_end_before_quoted_decisions() {
+        for start in MARKED_TOOL_FENCES {
+            for count in [1, MAX_ROWS + 1, 521] {
+                let output = "\r\n     echo hi".repeat(count);
+                check_marked_tool_fence(
+                    &format!("{start}{output}\r\n     ```\r\n\r\n│ [결정 필요] 실제\r\n│ 1. 승인\r\n│ 2. 취소\r\n[완료] 실제"),
+                    &[Decision, Choice, Choice, Summary],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marked_tool_fences_own_quoted_closes_after_blank_lines() {
+        for start in MARKED_TOOL_FENCES {
+            for gap in [0, MAX_ROWS + 1, 521] {
+                let lines = "\r\nline".repeat(gap);
+                check_marked_tool_fence(
+                    &format!("{start}\r\n│ echo 1\r\n\r\n│ ```{lines}\r\n• [완료] 실제\r\n› 직접 입력\r\n> <hc from=x>자동</hc>\r\n  [결정 필요] 실행?\r\n  1. 승인"),
+                    &[Summary, UserPrompt, AutoInjected, Decision, Choice],
+                );
+            }
+        }
+    }
+
+    const MARKED_TOOL_FENCES: [&str; 8] = [
+        "⏺ Custom\r\n  ⎿  ```sh",
+        "⏺ Bash(cat task.md)\r\n  ⎿  ```sh",
+        "• Ran cat task.md\r\n  └ ```sh",
+        "⏺ Custom\r\n  ⎿  │ ```sh",
+        "• Ran cat task.md\r\n\r\n  └ ```sh",
+        "• Ran git diff\r\n\x1b[32m+```sh\x1b[0m",
+        "• Ran git diff\r\n\x1b[32m+ ```sh\x1b[0m",
+        "• Ran git diff\r\n\x1b[31m-```sh\x1b[0m",
+    ];
+
+    fn check_marked_tool_fence(text: &str, expected: &[Kind]) {
+        let mut vt = agent_vt(80, expected.len() as u16);
+        vt.write(text.as_bytes());
+        let mut h = Highlighter::default();
+        check_cached(&mut vt, &mut h, expected);
+        assert_eq!(h.history.as_ref().unwrap().checkpoint.scanner.fence, None);
+        check_checkpoint_replay(&mut vt);
+        vt.scroll_to_top();
+        check_cached(&mut vt, &mut h, &vec![Plain; expected.len()]);
+        vt.scroll_to_bottom();
+        check_cached(&mut vt, &mut h, expected);
+    }
+
+    #[test]
+    fn markdown_links_continue_word_wrapped_headers() {
+        for cols in [80, 174, 212] {
+            let title = format!("  [결정 필요] {}", "a".repeat(usize::from(cols) - 20));
+            let link = "  [문서](./README.md) 확인";
+            check_agy(
+                cols,
+                &[
+                    (&title, Decision),
+                    (link, Decision),
+                    ("", Plain),
+                    ("  1. 지금", Choice),
+                    ("  2. 나중에", Choice),
+                ],
+            );
+            let tail = "a".repeat(usize::from(cols) - 14);
+            check_agy(
+                cols,
+                &[
+                    (&format!("  [차단] {tail}"), Warning),
+                    (link, Warning),
+                    (&format!("  [완료] {tail}"), Summary),
+                    (link, Summary),
+                    (&title, Decision),
+                    ("  [참고] 메모", Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    (link, Plain),
+                    (&title, Decision),
+                    ("  [주의](./README.md)", Warning),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_links_continue_word_wrapped_nested_choices() {
+        for cols in [80, 174, 212] {
+            let nested = format!("    • {}", "a".repeat(usize::from(cols) - 11));
+            let link = "    [문서](./README.md) 확인";
+            check_agy(
+                cols,
+                &[
+                    ("  [결정 필요] 선택", Decision),
+                    ("  1. 먼저 확인", Choice),
+                    (&nested, Choice),
+                    (link, Choice),
+                    ("  2. 나중에", Choice),
+                ],
+            );
+            check_agy(
+                cols,
+                &[
+                    ("  [결정 필요] 선택", Decision),
+                    ("    • 짧게", Choice),
+                    (link, Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    (&nested, Choice),
+                    ("", Plain),
+                    (link, Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    (&nested, Choice),
+                    ("    [참고] 메모", Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    (&nested, Choice),
+                    ("  [문서](./README.md) 확인", Plain),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_links_continue_only_word_wrapped_choices() {
+        for cols in [80, 174] {
+            let option = format!("  1. {}", "a".repeat(usize::from(cols) - 10));
+            let link = "  [문서](./README.md) 확인";
+            check_agy(
+                cols,
+                &[
+                    ("  [결정 필요] 선택", Decision),
+                    (&option, Choice),
+                    (link, Choice),
+                    ("  2. B", Choice),
+                    ("  [결정 필요] 선택", Decision),
+                    ("  1. A", Choice),
+                    ("  [문서](./README.md)", Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    ("  1. A", Choice),
+                    ("  [참고] 메모", Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    (&option, Choice),
+                    ("  [참고] 메모", Plain),
+                    ("  [결정 필요] 선택", Decision),
+                    (&option, Choice),
+                    ("  [주의](./README.md)", Warning),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_command_continuation_is_not_the_tool_body() {
+        for (cols, count) in [(174, 142), (212, 180)] {
+            let head = format!("● Ran (git diff --check -- {}", "a".repeat(count));
+            check_agy(
+                cols,
+                &[
+                    (&head, Plain),
+                    ("  src/vt.rs) (ctrl+o to expand)", Plain),
+                    ("", Plain),
+                    ("  [차단] 문제", Warning),
+                    ("  [결정 필요] 조치", Decision),
+                    ("  1. A", Choice),
+                    ("  2. B", Choice),
+                ],
+            );
+        }
+        assert_eq!(
+            classify(&[
+                "● Ran (cat example)",
+                "  ⎿  (ctrl+o to expand)",
+                "",
+                "  [주의] 예시",
+                "● [완료] 실제"
+            ]),
+            [Plain, Plain, Plain, Plain, Summary]
+        );
+    }
+
+    #[test]
+    fn collapsed_command_hint_can_wrap_between_words() {
+        for (count, prefix, rest) in [
+            (138, "(ctrl+o to", "  expand)"),
+            (141, "(ctrl+o", "  to expand)"),
+        ] {
+            let head = format!("● Ran (git diff -- {}) {prefix}", "a".repeat(count));
+            check_agy(
+                174,
+                &[
+                    (&head, Plain),
+                    (rest, Plain),
+                    ("", Plain),
+                    ("  [차단] 실제", Warning),
+                    ("  [결정 필요] 다음 진행 방향", Decision),
+                    ("", Plain),
+                    ("  1. 지금", Choice),
+                    ("  2. 나중에", Choice),
+                    ("  ──────", Plain),
+                    ("  [완료] 실제", Summary),
+                ],
+            );
+        }
+        // Matching fragments without a word wrap are just output.
+        check_agy(
+            174,
+            &[
+                ("● Ran (git diff) (ctrl+o to", Plain),
+                ("  expand)", Plain),
+                ("", Plain),
+                ("  [차단] 예시", Plain),
+                ("• [완료] 실제", Summary),
+            ],
+        );
+    }
+
+    #[test]
+    fn collapsed_command_can_span_three_lines() {
+        let head = format!("● Ran (git diff -- {}", "a".repeat(150));
+        let middle = format!("  {}", "b".repeat(165));
+        check_agy(
+            174,
+            &[
+                (&head, Plain),
+                (&middle, Plain),
+                ("  src/vt.rs) (ctrl+o to expand)", Plain),
+                ("", Plain),
+                ("  [차단] 실제", Warning),
+            ],
+        );
+        // Without a hint, wrapped output still owns indented examples.
+        // A later hint in ordinary output cannot undo that decision.
+        check_agy(
+            174,
+            &[
+                (&head, Plain),
+                (&middle, Plain),
+                ("", Plain),
+                ("  [차단] 예시", Plain),
+                (&head, Plain),
+                (&middle, Plain),
+                ("  ok", Plain),
+                ("  output (ctrl+o to expand)", Plain),
+                ("", Plain),
+                ("  [차단] 예시", Plain),
+                ("• [완료] 실제", Summary),
+            ],
+        );
+    }
+
+    #[test]
+    fn issue_references_continue_wrapped_choices_but_headings_end_them() {
+        let option = format!("  1. {}", "a".repeat(70));
+        check_agy(
+            80,
+            &[
+                ("  [결정 필요] 선택", Decision),
+                ("", Plain),
+                (&option, Choice),
+                ("  #1659 이슈를 닫습니다.", Choice),
+                ("  2. 이슈를 유지합니다.", Choice),
+                ("  ──────", Plain),
+                ("  [필독] 선택", Decision),
+                (&option, Choice),
+                ("  ## 제목", Plain),
+                ("  2. 다음", Plain),
+                (&format!("  [보류] {}", "a".repeat(66)), Warning),
+                ("  #1659 참조", Warning),
+            ],
+        );
+    }
+
+    #[test]
+    fn decision_choices_resume_after_an_immediate_code_fence() {
+        check_scroll_both_ways(64,
+            "  [결정 필요] 아래 명령을 실행할까요?\r\n  ```sh\r\n  cargo test\r\n  ```\r\n  1. 지금\r\n  2. 나중에",
+            &[Decision, Plain, Plain, Plain, Choice, Choice]);
+    }
+
+    #[test]
+    fn narrow_rows_do_not_extend_short_headers_and_choices() {
+        for (start, row, n, first) in [
+            ("  [보류]", "  ok", 128, &[Warning][..]),
+            ("[필독]\r\n1. A", "일반", 25, &[Decision, Choice][..]),
+        ] {
+            let mut vt = agent_vt(8, (first.len() + n) as u16);
+            vt.write(start.as_bytes());
+            vt.write(format!("\r\n{row}").repeat(n).as_bytes());
+            let mut expected = vec![Plain; first.len() + n];
+            expected[..first.len()].copy_from_slice(first);
+            check_cached(&mut vt, &mut Highlighter::default(), &expected);
+        }
+    }
+
+    #[test]
+    fn hard_wrap_margin_scales_with_grid_width() {
+        for (cols, margin) in [(24, 1), (48, 3), (80, 4), (174, 4), (212, 4)] {
+            // Six cells in the next word and one separating space.
+            let used = cols - margin - 7;
+            let head = format!("  [보류] {}", "x".repeat(used as usize - 9));
+            let long = format!("{head}x");
+            check_agy(
+                cols,
+                &[
+                    (&head, Warning),
+                    ("  다음줄", Plain),
+                    (&long, Warning),
+                    ("  다음줄", Warning),
+                    ("  [필독]", Decision),
+                    (&format!("  1. {}", "a".repeat(used as usize - 4)), Choice),
+                    ("  다음줄", Choice),
+                    ("  2. 끝", Choice),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_wide_indent_is_the_same_on_screen_and_in_scrollback() {
+        for first in [
+            "\x1b[8m\u{3000}\x1b[0m",
+            "\u{3000}",
+            "  ",
+            "\x1b[8m한\x1b[0m",
+        ] {
+            for next in [first, "  "] {
+                let text = format!("{first}[보류] 12345678901234\r\n{next}이어짐\r\nend\r\nend");
+                check_scroll_both_ways(24, &text, &[Warning, Warning, Plain, Plain]);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_last_cell_is_not_a_wide_wrap_spacer() {
+        check_scroll_both_ways(8, "    [필\x1b[8mX\x1b[0m독]\r\n1. A\r\n2. B", &[Plain; 4]);
+        check_scroll_both_ways(
+            8,
+            "    [필독]\r\n1. A\r\n2. B",
+            &[Decision, Decision, Choice, Choice],
+        );
+    }
+
+    #[test]
+    fn agy_collapsed_tools_then_indented_headers_and_wrapped_choices() {
+        check_agy(174, &[
+            ("> <hc from=\"t591\" reach=\"hc send t591\">두 작업의 진행 상황을 알려 주세요.</hc>", AutoInjected),
+            ("▸ Thought", Plain),
+            ("○ Thought", Plain),
+            ("● Explored 1 file (main.js)", Plain),
+            ("● Ran (git status --short)", Plain),
+            ("● Edited 1 file (main.js)", Plain),
+            ("● Ran (git diff --check) (ctrl+o to expand)", Plain),
+            ("", Plain),
+            ("  [보류] usage-limits와 터미널 색 구분 작업은 범위가 달라서 이번 반영을 어디까지 진행할지 먼저 결정해야 합니다. 두 작업을 함께 진행하면 한 번 더 검토가 필요할 수 있어", Warning),
+            ("  R1에서 작업 범위를 먼저 확인하겠습니다.", Warning),
+            ("  ──────", Plain),
+            ("  • [바로 실행 가능] usage-limits", Summary),
+            ("  • [보류] 터미널 색 구분", Warning),
+            ("  • [주의] / [미검증]", Warning),
+            ("  ──────", Plain),
+            ("  [결정 필요] 다음 진행 방향", Decision),
+            ("", Plain),
+            ("  1. usage-limits만 먼저 반영하고 터미널 색 구분은 별도 작업 단위로 분리합니다. 이번 요청에서 수정한 설정과 검사 관련 파일 세 개(main.js, zones.check.cjs,", Choice),
+            ("  windows.check.cjs)은 함께 반영합니다.", Choice),
+            ("  2. 터미널 색 구분만 반영합니다.", Choice),
+            ("  3. 두 변경을 한 번에 적용합니다. 두 탭에서 같은 결과를 확인해야 합니다. 터미널에서 긴 선택지가 줄을 바꾸거나 도구 실행 결과가 출력된 뒤에도 모든 태그와 선택지 강조가", Choice),
+            ("  유지되는지 확인합니다.", Choice),
+        ]);
+    }
+
+    #[test]
+    fn agy_wrapped_bullets_stop_at_the_rendered_rule() {
+        check_agy(174, &[
+            ("  [완료] 터미널 색 구분 적용", Summary),
+            ("  [필독] 확인한 항목", Decision),
+            ("  • 터미널 색 구분 적용 후에도 에이전트의 긴 응답이 두 줄로 나뉘면 첫 번째 선택지에만 강조가 남았습니다. 두 번째 이후의 선택지도 마찬가지였습니다. 이제 선택지 강조가 끊기지", Choice),
+            ("  않고, 뒤따르는 항목도 같은 색으로 보입니다.", Choice),
+            ("  • 실행 로그를 접은 뒤 바로 이어지는 답변의 두 칸 들여쓰기를 도구 본문으로 인식했습니다. 일부 태그가 화면에 표시되지 않았습니다. 이제 빈 줄이 있는 경우에는 다음 응답의", Choice),
+            ("  제목을 강조합니다.", Choice),
+            ("  • 화면 위로 올라간 대화는 마지막 체크포인트부터 다시 읽습니다. 가로 폭을 줄이고 위아래로 스크롤할 때 선택지와 제목이 여러 줄로 나뉘더라도 처음부터 읽은 경우와 비교해", Choice),
+            ("  차이가 없습니다.", Choice),
+            ("  ──────", Plain),
+            ("  반영 내역 요약", Plain),
+        ]);
+    }
+
+    #[test]
+    fn agy_narrow_headers_keep_their_kind_across_word_wraps() {
+        check_agy(80, &[
+            ("  [보류] 릴리스에 포함할 변경을 하나만 고른 뒤에 다음 배포 작업을 진행할 수", Warning),
+            ("  있습니다.", Warning),
+            ("  [완료] 현재 터미널에서 한글과 영문이 섞인 목록의 80열 고정 폭 줄바꿈을", Summary),
+            ("  검증했습니다.", Summary),
+            ("  • [바로 실행 가능] 로컬 저장소의 변경 파일과 테스트, 빌드 결과를 모두 확인하고", Summary),
+            ("  보고합니다.", Summary),
+            ("  [결정 필요] 설치를 진행하기 전 아래 두 가지 방법 중 원하는 배포 시점을 선택해", Decision),
+            ("  주세요.", Decision),
+            ("  1. 지금", Choice),
+            ("  2. 다음 주", Choice),
+            ("  정리", Plain),
+        ]);
+    }
+
+    #[test]
+    fn agy_tool_bodies_protect_cli_examples_across_blanks() {
+        check_agy(
+            48,
+            &[
+                ("• Edited 2 files (+9 -2)", Plain),
+                ("  └ file1", Plain),
+                ("", Plain),
+                ("  └ file2", Plain),
+                ("• [완료]", Summary),
+                ("⏺ Bash(ls)", Plain),
+                ("  ⎿  output", Plain),
+                ("", Plain),
+                ("  [결정 필요] 예시", Plain),
+                ("⏺ [주의]", Warning),
+            ],
+        );
+    }
+
+    #[test]
+    fn agy_rules_end_headers_and_choices_even_at_the_right_edge() {
+        for marker in ['─', '━', '═', '-', '=', '*', '_'] {
+            let rule = format!("  │ {marker}{marker}{marker}  ");
+            assert_eq!(
+                classify(&["  [필독]", &rule, "  1. 다음"]),
+                [Decision, Plain, Plain]
+            );
+        }
+        for text in ["──", "━─━", "- - -", "___xyz", "abc"] {
+            assert!(!horizontal_rule(text));
+        }
+        check_agy(
+            24,
+            &[
+                ("  [완료] 123456789012", Summary),
+                ("  ──────", Plain),
+                ("  [결정 필요] 1234567", Decision),
+                ("  ──────", Plain),
+                ("  1. 다음", Plain),
+                ("  [필독]", Decision),
+                ("  1. 12345678901234567", Choice),
+                ("  ──────", Plain),
+                ("  2. 다음", Plain),
+            ],
+        );
+    }
+
+    #[test]
+    fn agy_wrapping_does_not_spend_intro_lines_or_cross_a_blank() {
+        check_agy(
+            24,
+            &[
+                ("  [필독]", Decision),
+                ("  설명 12345678901234", Choice),
+                ("  다음 줄", Choice),
+                ("  둘째", Choice),
+                ("  셋째", Plain),
+                ("  [결정 필요]", Decision),
+                ("  1. 12345678901234567", Choice),
+                ("", Plain),
+                ("  정리", Plain),
+                ("  [보류] 123456789012", Warning),
+                ("", Plain),
+                ("  다음 단락", Plain),
+                ("  [필독]", Decision),
+                ("  1. 12345678901234567", Choice),
+                ("  ```", Plain),
+                ("  ```", Plain),
+                ("  정리", Plain),
+            ],
+        );
+    }
+
+    #[test]
+    fn agy_word_width_uses_the_first_and_last_physical_rows() {
+        let mut vt = agent_vt(24, 6);
+        vt.write(format!(
+            "  │ 한글e\u{301}  다음\x1b[8mX\x1b[0m\r\n  [보류] {}\r\n  │ 한글 abcdefghijklmnop\r\n  정리",
+            "a".repeat(34)
+        ).as_bytes());
+        check_checkpoint_replay(&mut vt);
+        let source = vt.captured_scrollback();
+        let first = source.line(0).unwrap();
+        assert_eq!((first.cols, first.used, first.first_word), (24, 15, 5));
+        assert_eq!(source.line(2).unwrap().used, 19);
+        assert_eq!(source.line(3).unwrap().first_word, 4);
+        assert_eq!(source.line(4).unwrap().used, 1);
+        check_cached(
+            &mut vt,
+            &mut Highlighter::default(),
+            &[Plain, Warning, Warning, Warning, Warning, Plain],
+        );
     }
 
     #[test]
@@ -1685,16 +2780,28 @@ mod tests {
 
     #[test]
     fn ten_thousand_history_rows_advance_one_row_per_scroll() {
+        check_incremental_scroll(10_000);
+    }
+
+    #[test]
+    fn ninety_five_thousand_history_rows_advance_one_row_per_scroll() {
+        check_incremental_scroll(95_000);
+    }
+
+    fn check_incremental_scroll(top: u32) {
         use std::time::Instant;
         let mut vt = agent_vt(96, 24);
-        vt.set_scrollback_lines(20_000);
-        vt.write(&b"hello from the terminal\r\n".repeat(10_023));
+        vt.set_scrollback_lines(100_000);
+        vt.write(&b"hello from the terminal\r\n".repeat(top as usize + 23));
         let mut h = Highlighter::default();
         let start = Instant::now();
         let _ = scan(&mut vt, &mut h);
         let cold = start.elapsed();
         let history = h.history.as_ref().unwrap();
-        assert_eq!((history.top, history.checkpoint.advanced), (10_000, 9_880));
+        assert_eq!(
+            (history.top, history.checkpoint.advanced),
+            (top, top - vt::TRANSCRIPT_LOOKBACK)
+        );
         let mut ticks = Vec::new();
         for step in 1..=100 {
             vt.write(b"hello from the terminal\r\n");
@@ -1702,11 +2809,11 @@ mod tests {
             let _ = scan(&mut vt, &mut h);
             ticks.push(start.elapsed());
             let history = h.history.as_ref().unwrap();
-            assert_eq!(history.top, 10_000 + step);
+            assert_eq!(history.top, top + step);
             assert_eq!(history.checkpoint.advanced, 1);
         }
         ticks.sort_unstable();
-        eprintln!("R6SPEED 96x24 + 10000, 100 frames, capture+styles: cold {cold:?}, p50 {:?}, p95 {:?}, max {:?}", ticks[49], ticks[94], ticks[99]);
+        eprintln!("R6SPEED 96x24 + {top}, 100 frames, capture+styles: cold {cold:?}, p50 {:?}, p95 {:?}, max {:?}", ticks[49], ticks[94], ticks[99]);
     }
 
     #[test]
@@ -1901,8 +3008,16 @@ mod tests {
             "⏺ Updated files",
             "⏺ NotebookEdit",
         ] {
+            assert_eq!(classify(&[head, "  [결정 필요] 예시"]), [Plain; 2]);
+            assert_eq!(
+                classify(&[head, "", "  [결정 필요] 실행?", "  1. 승인"]),
+                [Plain, Plain, Decision, Choice]
+            );
             let mut vt = agent_vt(48, 6);
-            vt.write(format!("{head}\r\n\r\n  [결정 필요] 실행 여부\r\n  1. 승인\r\n  [주의] 주의사항\r\n› 다음").as_bytes());
+            vt.write(
+                format!("{head}\r\n  ⎿  output\r\n\r\n  [결정 필요] 예시\r\n  1. 승인\r\n› 다음")
+                    .as_bytes(),
+            );
             check_cached(
                 &mut vt,
                 &mut Highlighter::default(),
@@ -1911,13 +3026,21 @@ mod tests {
         }
         for head in ["⏺ Custom", "● 알 수 없는 도구", "• Other"] {
             assert_eq!(
-                classify(&[head, "  ⎿  output", "  [결정 필요] 예시", "[완료] 실제"]),
-                [Plain, Plain, Plain, Summary]
+                classify(&[head, "  ⎿  output", "", "  [결정 필요] 예시", "[완료] 실제"]),
+                [Plain, Plain, Plain, Plain, Summary]
             );
-            assert_eq!(
-                classify(&[head, "", "  ⎿  output", "  [결정 필요] 실제"]),
-                [Plain, Plain, Plain, Decision]
-            );
+            for marker in ["  ⎿  output", "  └ file", "└ output"] {
+                assert_eq!(
+                    classify(&[head, "", marker, "  [결정 필요] 실제"]),
+                    [Plain, Plain, Plain, Decision]
+                );
+            }
+            for marker in ["  └ file", "└ output"] {
+                assert_eq!(
+                    classify(&[head, marker, "", "  [결정 필요] 실제"]),
+                    [Plain, Plain, Plain, Decision]
+                );
+            }
         }
     }
 
@@ -2025,6 +3148,7 @@ mod tests {
     fn ordinary_transcripts_do_not_prefetch_hidden_rows() {
         for prefix in [0, 140] {
             for text in [
+                "intro\r\nfirst\r\nsecond\r\n⏺ Custom",
                 "⏺ 질문이 있습니다.\r\n\r\n  [결정 필요]\r\n  1. 승인",
                 "› <hc from=x>\r\nmessage\r\n</hc>\r\n[완료]",
             ] {
@@ -2332,7 +3456,7 @@ mod tests {
             &mut Highlighter::default(),
             &[Plain, Plain, Plain, Plain, Plain, Warning],
         );
-        for gap in ["", "\r\n\r\n  "] {
+        for gap in ["", "  ⎿  output\r\n\r\n  "] {
             let mut vt = agent_vt(56, 5);
             vt.write(format!("• Ran cat task.txt\r\n{gap}│ [필독] 예시\r\n│ ```sh\r\n• [완료] 실제\r\n› 직접 입력").as_bytes());
             check_cached(
@@ -2341,6 +3465,22 @@ mod tests {
                 &[Plain, Plain, Plain, Summary, UserPrompt],
             );
         }
+        // An indented quote resumes output even after several blank rows.
+        check_scroll_both_ways(
+            56,
+            "• Ran cat task.txt\r\n\r\n\r\n  │ [필독] 예시\r\n│ ```sh\r\n• [완료] 실제\r\n› 직접 입력",
+            &[Plain, Plain, Plain, Plain, Plain, Summary, UserPrompt],
+        );
+        assert_eq!(
+            classify(&[
+                "  [필독]",
+                "  │ ```",
+                "  • [완료] 예시",
+                "  │ ```",
+                "  1. 지금"
+            ]),
+            [Decision, Plain, Plain, Plain, Choice]
+        );
         let mut vt = agent_vt(56, 3);
         vt.write("• Ran cargo test --locked\r\n\r\n│ [결정 필요] 실제 인용".as_bytes());
         check_cached(
