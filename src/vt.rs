@@ -807,12 +807,29 @@ struct Row {
     wraps: bool,
 }
 
+#[derive(Clone)]
+struct LinkText {
+    text: String,
+    spots: Vec<Spot>,
+    joins: Vec<usize>, // Byte offsets after hard breaks, excluding terminal wraps.
+}
+
+fn starts_with_explicit_root(text: &str) -> bool {
+    text.starts_with("./") || text.starts_with("../") || text.starts_with("~/") || crate::links::drive_path(text)
+}
+
+fn extension_stem(text: &str) -> Option<&str> {
+    let (stem, ext) = text.rsplit_once('.')?;
+    (!ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(stem)
+}
+
 /// The text of `rows` and where each character shows. Where a row doesn't
 /// wrap, it loses its trailing blanks and the next row its leading ones, so
 /// a path a program broke across them reads whole.
-fn link_text(rows: &[Row], spaces_before: &[usize], local: bool) -> (String, Vec<Spot>) {
+fn link_text(rows: &[Row], spaces_before: &[usize], local: bool) -> LinkText {
     let mut text = String::new();
     let mut spots = Vec::new();
+    let mut joins = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let blank = |s: &Spot| row.text[s.byte..].starts_with(' ');
         let repeated_prefix = local && i == 0 && !row.wraps && row.prefix().is_some()
@@ -830,10 +847,11 @@ fn link_text(rows: &[Row], spaces_before: &[usize], local: bool) -> (String, Vec
             text.push(' ');
         }
         let base = text.len();
+        if local && i > 0 && !rows[i - 1].wraps { joins.push(base); }
         text.push_str(&row.text[from..to]);
         spots.extend(row.spots[start..end].iter().map(|s| Spot { byte: base + s.byte - from, ..s.clone() }));
     }
-    (text, spots)
+    LinkText { text, spots, joins }
 }
 
 impl Row {
@@ -853,25 +871,43 @@ impl Row {
         self.spots.get(self.first_word(true)).map_or("", |s| self.text[s.byte..].trim_end())
     }
 
-    fn joins(&self, next: &Row, cols: u16, local: bool) -> bool {
+    fn joins(&self, next: &Row, cols: u16, local: bool, extra: bool) -> bool {
         // A bullet starts a new list entry. An indented continuation of
         // the previous entry has no bullet of its own.
         if !self.wraps && next.text.trim_start().starts_with("• ") { return false; }
         if !local || self.wraps { return self.full(cols); }
+        let previous = self.content();
+        let following = next.content();
+        if extra && previous.ends_with(['/', '\\']) && (starts_with_explicit_root(following) || following.starts_with(['/', '\\'])) {
+            return false;
+        }
         if let Some(prefix) = next.prefix() {
             // A repeated gutter must be in the same column. Don't cross a
             // table separator or join two independent list entries.
             if self.prefix() != Some(prefix) { return false; }
-            let previous = self.content();
-            let following = next.content();
             if previous.contains('│') || following.contains('│') || previous.is_empty() || following.is_empty()
                 || following.starts_with('/') || following.starts_with("./") || following.starts_with("~/")
-                || previous.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+                || extension_stem(previous).is_some_and(|stem| {
+                    !extra || !stem.ends_with(['/', '\\']) || following.starts_with('.') || !following.contains(['/', '\\'])
+                })
             {
                 return false;
             }
         }
-        self.full(cols) || self.word_wrap(next, cols)
+        self.full(cols) || self.word_wrap(next, cols, extra)
+    }
+
+    fn glued_break(&self, next: &Row) -> bool {
+        let previous = self.content();
+        let following = next.content();
+        !starts_with_explicit_root(following) && !following.starts_with(['/', '\\']) && (
+            previous.ends_with(['/', '\\', '~', ':', '?', '&', '=', '%', '#', '+'])
+            || previous.strip_suffix(['-', '.', '_']).is_some_and(|s| s.ends_with(|c: char| !c.is_whitespace()))
+            || following.starts_with(['.', '-', '_'])
+            || self.prefix().is_some() && self.prefix() == next.prefix()
+                && !following.starts_with('.') && following.contains(['/', '\\'])
+                && extension_stem(previous).is_some_and(|stem| stem.ends_with(['/', '\\']))
+        )
     }
 
     fn used(&self) -> u16 {
@@ -888,11 +924,12 @@ impl Row {
     }
 
     /// A program wrapping at a space can leave more than EDGE cells free.
-    /// Count display cells (including wide characters), excluding indentation.
-    fn word_wrap(&self, next: &Row, cols: u16) -> bool {
+    /// Preserve the original gutter discount on the first pass. Counting the
+    /// whole row can introduce more joins, which must wait for spare probes.
+    fn word_wrap(&self, next: &Row, cols: u16, exact_gutter: bool) -> bool {
         let first = next.first_word(true);
         let width: u16 = next.spots[first..].iter().take_while(|s| !next.text[s.byte..].starts_with(' ')).map(|s| s.width).sum();
-        let gutter = if next.prefix().is_some() {
+        let gutter = if !exact_gutter && next.prefix().is_some() {
             self.spots.get(self.first_word(true)).map_or(0, |s| s.x)
         } else { 0 };
         let used = self.used().saturating_sub(gutter);
@@ -900,15 +937,21 @@ impl Row {
     }
 }
 
-/// A short row can only be a word wrap. At the edge either kind of
-/// break is possible. For up to three ambiguous breaks try every combination,
-/// preferring to keep slashes attached. Bound the work on longer paragraphs.
-fn join_spaces(rows: &[Row], cols: u16) -> Vec<Vec<usize>> {
+/// Try every combination for up to three ambiguous breaks, preferring
+/// attached slashes. The second pass can also reach entirely new rows.
+fn space_choices(rows: &[Row], cols: u16, extra: bool) -> Vec<Vec<usize>> {
     let mut required = Vec::new();
     let mut optional = Vec::new();
+    let mut short_glued = 0;
     for (i, pair) in rows.windows(2).enumerate() {
-        if !pair[0].wraps && pair[0].word_wrap(&pair[1], cols) {
-            if pair[0].full(cols) { optional.push(i + 1); } else { required.push(i + 1); }
+        if pair[0].wraps || !pair[0].word_wrap(&pair[1], cols, extra) { continue; }
+        if pair[0].full(cols) {
+            optional.push(i + 1);
+        } else if extra && pair[0].glued_break(&pair[1]) {
+            short_glued |= 1 << optional.len();
+            optional.push(i + 1);
+        } else {
+            required.push(i + 1);
         }
     }
     if optional.is_empty() { return vec![required]; }
@@ -925,7 +968,7 @@ fn join_spaces(rows: &[Row], cols: u16) -> Vec<Vec<usize>> {
             slashes |= 1 << bit;
         }
     }
-    masks.sort_by_key(|mask| (mask & slashes).count_ones());
+    masks.sort_by_key(|&mask| (mask != 0, mask & short_glued != short_glued, (mask & slashes).count_ones()));
     masks.into_iter().map(|mask| {
         let mut spaces = required.clone();
         for (bit, &i) in optional.iter().enumerate() {
@@ -950,7 +993,10 @@ pub enum LinkScan {
     /// Return None to try the visible label before the program's destination.
     Marked,
     Plain,
+    /// Check a neighboring file without selecting it as the click target.
+    Check,
     Joined,
+    Glob,
     Unresolved,
 }
 
@@ -1676,12 +1722,12 @@ impl Vt {
     /// link found there wins when it's longer. A matched unresolved path is
     /// considered only after those normal link and peek decisions.
     #[cfg(test)]
-    pub fn link_at(&self, col: u16, row: u16, find: impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
-        self.link_at_with(col, row, true, || false, find)
+    pub fn link_at(&self, col: u16, row: u16, mut find: impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
+        self.link_at_with(col, row, true, || false, |text, at, scan, _| find(text, at, scan))
     }
 
     pub fn link_at_with(&self, col: u16, row: u16, local: bool, exhausted: impl Fn() -> bool,
-        mut find: impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
+        mut find: impl FnMut(&str, usize, LinkScan, &[usize]) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
         if col >= self.cols || row >= self.rows {
             return None;
         }
@@ -1698,52 +1744,63 @@ impl Vt {
             last += 1;
         }
         let mut rows: Vec<Row> = (first..=last).map_while(|y| self.link_row(y)).collect();
-        let (text, spots) = link_text(&rows, &[], local);
+        let plain = link_text(&rows, &[], local);
+        let LinkText { text, spots, .. } = &plain;
         let at = spots.iter().position(|s| s.y == hovered && s.x <= col && col < s.x + s.width)?;
         let marked = if let Some(uri) = &spots[at].uri {
             let same = |s: &Spot| s.uri.as_ref() == Some(uri);
             let start = spots[..at].iter().rposition(|s| !same(s)).map_or(0, |i| i + 1);
             let end = spots[at..].iter().position(|s| !same(s)).map_or(spots.len(), |i| at + i);
             let marked = self.link_hit(uri, spots[start..end].iter(), top);
-            if find(uri, 0, LinkScan::Marked).is_some() {
+            if find(uri, 0, LinkScan::Marked, &[]).is_some() {
                 return Some(marked);
             }
             Some(marked)
         } else {
             None
         };
-        let hit = self.link_in(&text, &spots, top, at, &mut find, LinkScan::Plain);
+        let hit = self.link_in(&plain, top, at, &mut find, LinkScan::Plain);
 
         // A path can run across a break even when the hovered word does
         // not. Keep the word-only shortcut for ordinary prose.
         const BROKEN: u32 = 4;
-        let word = word_range(&text, spots[at].byte);
+        let word = word_range(text, spots[at].byte);
         let path = local && text.contains(['/', '\\', '.']);
+        // The two passes have independent contiguous ranges. Either can
+        // stop first, but they can share the rows read from the terminal.
+        let extend = |limits: &mut [usize; 2], len: usize, prev: &Row, next: &Row| {
+            for (i, limit) in limits.iter_mut().enumerate() {
+                if *limit == len && (i == 0 || local) && prev.joins(next, self.cols, local, i == 1) {
+                    *limit += 1;
+                }
+            }
+            limits.iter().any(|&n| n > len)
+        };
         let mut above = Vec::new();
+        let mut up_limits = [0; 2];
         if path || text[..word.start].trim().is_empty() {
             for y in (first.saturating_sub(BROKEN)..first).rev() {
                 let Some(row) = self.link_row(y) else { break };
                 let next = above.last().unwrap_or(&rows[0]);
-                if !row.joins(next, self.cols, local) {
-                    break;
-                }
+                if !extend(&mut up_limits, above.len(), &row, next) { break; }
                 above.push(row);
             }
         }
         let mut below = Vec::new();
+        let mut down_limits = [0; 2];
         if path || text[word.end..].trim().is_empty() {
             for y in last + 1..=last + BROKEN {
                 let Some(row) = self.link_row(y) else { break };
                 let prev = below.last().unwrap_or(rows.last()?);
-                if !prev.joins(&row, self.cols, local) {
-                    break;
-                }
+                if !extend(&mut down_limits, below.len(), prev, &row) { break; }
                 below.push(row);
             }
         }
-        let (group, up_most, down_most) = (rows.len(), above.len(), below.len());
+        let (group, up_most) = (rows.len(), above.len());
         rows.splice(0..0, above.into_iter().rev());
         rows.extend(below);
+        let mut standalone = vec![None; rows.len()];
+        standalone[up_most + (hovered - first) as usize] = Some(hit.is_some());
         // Fewest rows first; the longest link wins, so a break next to a
         // slash doesn't stop at the folder before it.
         let context = |text: &str, at, spaced: bool| {
@@ -1753,47 +1810,88 @@ impl Vt {
                 text[word_range(text, at)].to_owned()
             }
         };
-        let mut tried = vec![context(&text, spots[at].byte, false)];
-        let mut best: Option<(LinkHit, String, Vec<Spot>, usize)> = None;
-        // Whether `find` last saw the link we'd return: it may keep what it saw.
+        let mut best: Option<(LinkHit, LinkText, usize, LinkScan)> = None;
+        let mut base_won = false;
+        let mut best_rows = 0;
+        let mut quoted_rows = 0;
+        // Whether find last saw the winning link. A replay must use the same detector.
         let mut fresh = true;
-        'joins: for joined in 1..=up_most + down_most {
-            for up in joined.saturating_sub(down_most)..=joined.min(up_most) {
-                if exhausted() { break 'joins; }
-                let start = up_most - up;
-                let part = &rows[start..start + group + joined];
-                // A directory entry followed by another quoted or tabular
-                // entry must not displace a verified standalone hit. Still
-                // enumerate the same candidates while collecting a WSL query.
-                let separate = local && hit.is_some() && part.windows(2).any(|p| {
-                    !p[0].wraps && p[0].prefix().is_some() && p[0].prefix() == p[1].prefix()
-                        && p[0].content().ends_with(['/', '\\'])
-                });
-                let choices = if local { join_spaces(part, self.cols) } else { vec![Vec::new()] };
-                for spaces in choices {
-                    if exhausted() { break 'joins; }
-                    let (text, spots) = link_text(part, &spaces, local);
-                    let Some(at) = spots.iter().position(|s| s.y == hovered && s.x <= col && col < s.x + s.width) else { continue };
-                    let key = context(&text, spots[at].byte, !spaces.is_empty());
-                    if tried.contains(&key) {
-                        continue;
-                    }
-                    tried.push(key);
-                    let Some(found) = self.link_in(&text, &spots, top, at, &mut find, LinkScan::Joined) else { continue };
-                    let longest = best.as_ref().map(|b| &b.0).or(hit.as_ref()).map_or(0, |h| h.target.len());
-                    fresh = !separate && found.target.len() > longest;
-                    if fresh {
-                        best = Some((found, text, spots, at));
+        // Always collect the same probes for WSL. Once the original pass
+        // has a winner, later probes can only require replaying that winner.
+        'scans: for scan in [LinkScan::Joined, LinkScan::Glob] {
+            if scan == LinkScan::Glob && (!local || exhausted() || !rows.iter().any(|row| row.text.contains(['*', '?']))) { break; }
+            let mut tried = Vec::new();
+            if scan == LinkScan::Joined { tried.push(context(text, spots[at].byte, false)); }
+            for extra in [false, true] {
+                if extra && (!local || exhausted()) { break; }
+                let (up_limit, down_limit) = (up_limits[extra as usize], down_limits[extra as usize]);
+                // Zero joins is the plain row, already scanned for ordinary files.
+                let first_join = usize::from(scan == LinkScan::Joined || extra);
+                for joined in first_join..=up_limit + down_limit {
+                    for up in joined.saturating_sub(down_limit)..=joined.min(up_limit) {
+                        if exhausted() { break 'scans; }
+                        let start = up_most - up;
+                        let part = &rows[start..start + group + joined];
+                        // A directory entry followed by another quoted or tabular
+                        // entry must not displace a verified standalone hit. Still
+                        // enumerate the same candidates while collecting a WSL query.
+                        let mut separate = false;
+                        for (i, p) in part.windows(2).enumerate() {
+                            if !local || p[0].wraps || p[0].prefix().is_none() || p[0].prefix() != p[1].prefix() { continue; }
+                            let previous = p[0].content();
+                            separate |= hit.is_some() && previous.ends_with(['/', '\\']);
+                            if !extra || !extension_stem(previous).is_some_and(|s| s.ends_with(['/', '\\'])) { continue; }
+                            // Probe both sides independently of previous hits. Collection and
+                            // replay must visit the same rows even before WSL has results.
+                            for (side, row) in p.iter().enumerate() {
+                                let slot = &mut standalone[start + i + side];
+                                separate |= *slot.get_or_insert_with(|| {
+                                    let label = link_text(std::slice::from_ref(row), &[], true);
+                                    let pos = if side == 0 {
+                                        row.spots.iter().rposition(|s| !row.text[s.byte..].starts_with(' ')).unwrap()
+                                    } else { row.first_word(true) };
+                                    self.link_in(&label, top, pos, &mut find, LinkScan::Check).is_some()
+                                });
+                            }
+                        }
+                        let choices = if local { space_choices(part, self.cols, extra) } else { vec![Vec::new()] };
+                        for spaces in choices {
+                            if exhausted() { break 'scans; }
+                            let label = link_text(part, &spaces, local);
+                            let Some(at) = label.spots.iter().position(|s| s.y == hovered && s.x <= col && col < s.x + s.width) else { continue };
+                            let key = context(&label.text, label.spots[at].byte, !spaces.is_empty());
+                            if tried.contains(&key) {
+                                continue;
+                            }
+                            tried.push(key);
+                            // A quoted glob spanning a hard break supersedes
+                            // shorter glob fragments, even when it is missing.
+                            if !base_won && scan == LinkScan::Glob && joined > 0
+                                && let Some(arg) = crate::links::quoted_glob_range(&label.text, label.spots[at].byte, &label.joins)
+                                && label.joins.iter().any(|&j| arg.start < j && j < arg.end)
+                            {
+                                quoted_rows = quoted_rows.max(part.len());
+                                if best_rows < quoted_rows && matches!(best, Some((_, _, _, LinkScan::Glob))) { best = None; }
+                            }
+                            let Some(found) = self.link_in(&label, top, at, &mut find, scan) else { continue };
+                            let longest = best.as_ref().map(|b| &b.0).or(hit.as_ref()).map_or(0, |h| h.target.len());
+                            fresh = !base_won && !separate && part.len() >= quoted_rows && found.target.len() > longest;
+                            if fresh {
+                                best_rows = part.len();
+                                best = Some((found, label, at, scan));
+                            }
+                        }
                     }
                 }
+                if scan == LinkScan::Joined && !extra { base_won = hit.is_some() || best.is_some(); }
             }
         }
         match best {
             Some((found, ..)) if fresh => Some(found),
-            Some((_, text, spots, at)) => self.link_in(&text, &spots, top, at, &mut find, LinkScan::Joined),
+            Some((_, label, at, scan)) => self.link_in(&label, top, at, &mut find, scan),
             None if fresh => hit,
-            None => self.link_in(&text, &spots, top, at, &mut find, LinkScan::Plain),
-        }.or_else(|| self.link_in(&text, &spots, top, at, &mut find, LinkScan::Unresolved)).or(marked)
+            None => self.link_in(&plain, top, at, &mut find, LinkScan::Plain),
+        }.or_else(|| self.link_in(&plain, top, at, &mut find, LinkScan::Unresolved)).or(marked)
     }
 
     /// Screen rows count from the top of the scrollback.
@@ -1880,7 +1978,8 @@ impl Vt {
     }
 
     /// The link `find` sees in `text` at spot `at`.
-    fn link_in(&self, text: &str, spots: &[Spot], top: u32, at: usize, find: &mut impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>, scan: LinkScan) -> Option<LinkHit> {
+    fn link_in(&self, label: &LinkText, top: u32, at: usize, find: &mut impl FnMut(&str, usize, LinkScan, &[usize]) -> Option<std::ops::Range<usize>>, scan: LinkScan) -> Option<LinkHit> {
+        let LinkText { text, spots, joins } = label;
         // A truncated OSC 8 may leave the end of its label unmarked. From
         // either side of that boundary allow the same damaged label, never
         // the destination or cells of an adjacent, unrelated mark.
@@ -1898,7 +1997,12 @@ impl Vt {
         if let Some(s) = spots[at..].iter().find(|s| foreign(s)) {
             visible.end = s.byte;
         }
-        let range = find(&text[visible.clone()], spots[at].byte - visible.start, scan)?;
+        let offsets: Vec<_>;
+        let joins = if visible == (0..text.len()) { joins } else {
+            offsets = joins.iter().filter(|at| visible.contains(at)).map(|at| at - visible.start).collect();
+            &offsets
+        };
+        let range = find(&text[visible.clone()], spots[at].byte - visible.start, scan, joins)?;
         let range = visible.start + range.start..visible.start + range.end;
         Some(self.link_hit(&text[range.clone()], spots.iter().filter(|s| range.contains(&s.byte)), top))
     }
@@ -4235,7 +4339,7 @@ mod tests {
         let mut vt = Vt::new(12, 10);
         vt.write(["/tmp/a-01.md"; 9].join("\r\n").as_bytes());
         let joined = std::cell::Cell::new(0);
-        vt.link_at_with(5, 4, true, || joined.get() >= 2, |_, _, scan| {
+        vt.link_at_with(5, 4, true, || joined.get() >= 2, |_, _, scan, _| {
             if scan == LinkScan::Joined { joined.set(joined.get() + 1); }
             None
         });

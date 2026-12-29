@@ -1562,10 +1562,11 @@ impl TerminalView {
         };
         let remote = self.address.contains('/');
         let mut target = None;
+        let mut marked_fallback = None;
         let mut recovering = false;
         let mut damaged_mark = false;
         use vt::LinkScan;
-        let hit = g.vt.link_at_with(col, row, !remote, || exhausted.get(), |text, at, scan| {
+        let hit = g.vt.link_at_with(col, row, !remote, || exhausted.get(), |text, at, scan, joins| {
             if scan == LinkScan::Marked {
                 let link = probe(text, scan);
                 recovering = !remote && links::local_file_uri(text).is_some()
@@ -1576,33 +1577,51 @@ impl TerminalView {
                 if !damaged_mark {
                     target = link.and_then(|l| l.click(&active)).map(LinkTarget::External);
                 }
+                if recovering { marked_fallback = target.take(); }
                 return (!recovering).then_some(0..text.len());
             }
             if scan == LinkScan::Unresolved && (active.is_empty() || recovering) {
+                // The VT falls back to the mark if it discarded a partial label.
+                if recovering { target = marked_fallback.take(); }
                 return None;
             }
-            let matched = links::find(text, at);
+            let matched = if scan == LinkScan::Glob { None } else { links::find(text, at) };
+            let mut globs = Vec::new();
             let candidates = if remote || scan == LinkScan::Unresolved {
                 matched.clone().into_iter().collect()
+            } else if scan == LinkScan::Check {
+                links::file_candidates(text, at, matched.clone(), false, false)
+            } else if scan == LinkScan::Glob {
+                globs = links::glob_candidates(text, at, joins, !joins.is_empty());
+                Vec::new()
             } else {
                 links::file_candidates(text, at, matched.clone(), damaged_mark, scan == LinkScan::Joined)
             };
             // Consume the same ordered budget on every pass. A hit can
             // decide this scan but cannot release slots to a later join.
             let mut chosen = None;
-            for range in candidates {
-                let raw = &text[range.clone()];
+            for candidate in candidates.into_iter().map(links::GlobCandidate::literal).chain(globs) {
+                let links::GlobCandidate { range, probe: spelling, dir_only } = candidate;
+                let raw = spelling.as_deref().unwrap_or(&text[range.clone()]);
                 let original = matched.as_ref() == Some(&range);
-                let link = if original { probe(raw, scan) } else { links::resolve_candidate(raw, |path| probe(path, scan)) };
+                let link = if dir_only && !raw.ends_with(['/', '\\']) {
+                    links::resolve_quoted_directory(raw, |path| probe(path, scan))
+                } else if original {
+                    probe(raw, scan)
+                } else {
+                    links::resolve_candidate(raw, |path| probe(path, scan))
+                };
                 let Some(link) = link else { continue };
                 if chosen.is_some() { continue; }
                 let eligible = match scan {
                     LinkScan::Plain if original && !recovering => link.native.is_some(),
-                    LinkScan::Plain | LinkScan::Joined => matches!(link.native, Some(links::Target::File(_))),
+                    LinkScan::Plain | LinkScan::Joined | LinkScan::Glob | LinkScan::Check => matches!(link.native, Some(links::Target::File(_))),
                     LinkScan::Unresolved => link.native.is_none() && (remote || !links::trailing_text(raw, at - range.start)),
                     LinkScan::Marked => unreachable!(),
                 };
-                if eligible && let Some(click) = link.click(&active) {
+                if eligible && scan == LinkScan::Check {
+                    chosen = Some(range);
+                } else if eligible && let Some(click) = link.click(&active) {
                     target = Some(LinkTarget::External(click));
                     chosen = Some(range);
                 }
@@ -4189,15 +4208,21 @@ mod tests {
         std::fs::remove_dir_all(cwd).unwrap();
     }
 
-    /// Compare a direct lookup with WSL's collect, resolve, replay sequence.
     fn file_hit(view: &super::TerminalView, col: u16, row: u16) -> Option<(crate::links::Click, crate::vt::Spans)> {
+        file_hit_with(view, col, row, crate::links::resolve)
+    }
+
+    /// Compare a direct lookup with WSL's collect, resolve, replay sequence.
+    fn file_hit_with(view: &super::TerminalView, col: u16, row: u16,
+        resolve: impl Fn(&str, Option<&std::path::Path>, bool) -> crate::links::Resolved,
+    ) -> Option<(crate::links::Click, crate::vt::Spans)> {
         use gpui::{point, px};
         let pos = point(px(9.0 * f32::from(col) + 1.0), px(18.0 * f32::from(row) + 1.0));
         let remote = view.address.contains('/');
         let mut probes = Vec::new();
         let direct = view.link_at_with(pos, |path| {
             probes.push(path.to_owned());
-            Some(crate::links::resolve(path, view.cwd.as_deref(), remote))
+            Some(resolve(path, view.cwd.as_deref(), remote))
         });
         if !remote {
             let (pending, query) = view.link_query(pos);
@@ -4206,7 +4231,7 @@ mod tests {
             let mut background = Vec::new();
             let resolved = query.resolve_with(|| true, |path| {
                 background.push(path.to_owned());
-                crate::links::resolve(path, query.cwd.as_deref(), false)
+                resolve(path, query.cwd.as_deref(), false)
             });
             let verified_mark = query.marked && resolved[&query.paths[0]].verified_local_file();
             if verified_mark {
@@ -4226,6 +4251,1131 @@ mod tests {
             super::LinkTarget::External(click) => (click, spans),
             other => panic!("unexpected peek: {other:?}"),
         })
+    }
+
+    /// Use virtual files so absolute paths and literal wildcard names work on every host.
+    #[track_caller]
+    fn check_path_cells(view: &super::TerminalView, files: &[&str], expected: Option<&str>, spans: &[(u16, u16, u16)]) {
+        check_path_spans(view, files, expected, spans, spans);
+    }
+
+    #[track_caller]
+    fn check_path_spans(view: &super::TerminalView, files: &[&str], expected: Option<&str>,
+        cells: &[(u16, u16, u16)], spans: &[(u16, u16, u16)]) {
+        use crate::links::{self, Target};
+        for &(row, first, last) in cells {
+            for col in first..=last {
+                let hit = file_hit_with(view, col, row, |raw, _, _| {
+                    let mut link = links::resolve("missing.md", None, false);
+                    link.native = files.contains(&raw).then(|| Target::File(raw.into()));
+                    link
+                });
+                assert_eq!(hit.map(|(click, spans)| (click.native, spans)),
+                    expected.map(|path| (Some(Target::File(path.into())), spans.to_vec())), "cell {col},{row}, files {files:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn mockup_links_cover_every_cell_across_short_hyphen_breaks(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (92, 16), cx));
+        view.update(cx, |view, _| {
+            let lines = [
+                "  • 한눈 비교판 (현재 HUD · 2-A · 2-B · D1 양피지 4분할):",
+                "  (/Users/flitto/Code/Games/산골식당/.hc-runs/2026-12-28-ui-motion-renewal/mockups/05-",
+                "  hud-ab-compare.png)",
+                "  • 영업 HUD 2-A (밸런스형 · 1280×720): (/Users/flitto/Code/Games/산골식당/.hc-runs/2026-",
+                "  12-28-ui-motion-renewal/mockups/01-hud-2a-balanced.png)",
+                "  • 영업 HUD 2-B (극단 미니멀 · 1280×720): (/Users/flitto/Code/Games/산골식당/.hc-",
+                "  runs/2026-12-28-ui-motion-renewal/mockups/02-hud-2b-minimal.png)",
+                "  • 새 양피지 주문 전표 — D1 컴팩트 (1280×720): (/Users/flitto/Code/Games/산골식당/.hc-",
+                "  runs/2026-12-28-ui-motion-renewal/mockups/03a-order-parchment-d1.png)",
+                "  • 새 양피지 주문 전표 — D5/D7 풀 밀도 (1280×720): (/Users/flitto/Code/Games/산골식당/.",
+                "  hc-runs/2026-12-28-ui-motion-renewal/mockups/03b-order-parchment-d3.png)",
+                "  • 요리사 4방향·쟁반 운반 아트 앵커 인씬 비교판 (1배 + 2배 확대 + BEFORE/AFTER):",
+                "  (/Users/flitto/Code/Games/산골식당/.hc-runs/2026-12-28-ui-motion-renewal/mockups/04-",
+                "  chef-anchor-in-scene.png)",
+            ];
+            view.grid.borrow_mut().vt.write(lines.join("\r\n").as_bytes());
+            for (name, row, start, end, tail) in [
+                ("05-hud-ab-compare.png", 1, 3, 85, 19),
+                ("01-hud-2a-balanced.png", 3, 41, 88, 55),
+                ("02-hud-2b-minimal.png", 5, 44, 81, 64),
+                ("03a-order-parchment-d1.png", 7, 49, 86, 69),
+                ("03b-order-parchment-d3.png", 9, 53, 87, 72),
+                ("04-chef-anchor-in-scene.png", 12, 3, 85, 25),
+            ] {
+                let path = format!("/Users/flitto/Code/Games/산골식당/.hc-runs/2026-12-28-ui-motion-renewal/mockups/{name}");
+                check_path_cells(view, &[&path], Some(&path), &[(row, start, end), (row + 1, 2, tail)]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn quoted_mockup_glob_prefers_the_literal_and_only_underlines_a_verified_parent(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let directory = "/Users/flitto/Code/Games/산골식당/.hc-runs/2026-12-28-ui-motion-renewal/mockups/";
+        let literal = format!("{directory}0*.png");
+        for marker in ["│", ">"] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (92, 4), cx));
+            view.update(cx, |view, _| {
+                let text = [
+                    "  │ 맥 미리보기(Preview)로 6장을 한 번에 띄우려면 아래 명령을 실행하시면 됩니다.",
+                    "  │ open /Users/flitto/Code/Games/산골식당/.hc-runs/2026-12-28-ui-motion-",
+                    "  │ renewal/mockups/0*.png",
+                ].join("\r\n").replace('│', marker);
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                check_path_cells(view, &[directory], Some(directory), &[(1, 9, 72), (2, 4, 19)]);
+                check_path_cells(view, &[directory], None, &[(2, 20, 25)]);
+                check_path_cells(view, &[directory, &literal], Some(&literal), &[(1, 9, 72), (2, 4, 25)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn corrected_gutter_width_never_displaces_a_four_row_date_from_the_base_query(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-gutter-budget-{}", std::process::id()));
+        let file = "My Work/images/archive/v.1/sources/bundle/.logs/my-file.2026-12-28";
+        std::fs::create_dir_all(cwd.join(file).parent().unwrap()).unwrap();
+        std::fs::write(cwd.join(file), "").unwrap();
+        for cols in [22, 24] {
+            for glob in [false, true] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 8), cx));
+                view.update(cx, |view, _| {
+                    view.cwd = Some(cwd.clone());
+                    let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                    view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                    let body = "│ open My Work/images/\r\n│ archive/v.1/sources/\r\n│ bundle/.logs/my-file\r\n│ .2026-12-28";
+                    let text = if glob {
+                        format!("│ previous-run-entry\r\n{body}\r\n│ next/*.jpg\r\n│ assets/images/*.jpg")
+                    } else {
+                        format!("{body}\r\n│ next/notes foo.md\r\n│ parent/dir/files.rs")
+                    };
+                    view.grid.borrow_mut().vt.write(text.as_bytes());
+                    let row = u16::from(glob);
+                    let spans = [(row, 7, 21), (row + 1, 2, 21), (row + 2, 2, 21), (row + 3, 2, 12)];
+                    for &(y, first, last) in &spans {
+                        for col in first..=last {
+                            let (click, underline) = file_hit(view, col, y).unwrap();
+                            assert_eq!(click.native, Some(Target::File(cwd.join(file))), "{cols} cols, glob={glob} at {col},{y}");
+                            assert_eq!(click.handlers[0].1["raw"], file);
+                            assert_eq!(underline, spans);
+                        }
+                    }
+                    let probe = |y: u16| {
+                        let (_, query) = view.link_query(gpui::point(gpui::px(19.0), gpui::px(f32::from(y) * 18.0 + 1.0)));
+                        query.paths.iter().position(|p| p == file).unwrap() + 1
+                    };
+                    if !glob {
+                        assert_eq!((probe(1), probe(2)), (26, 22));
+                    } else {
+                        assert_eq!(probe(2), if cols == 22 { 30 } else { 28 });
+                    }
+                });
+            }
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn four_line_archive_keeps_its_extension_within_the_probe_budget(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for cols in [20u16, 92] {
+            let pad = "x".repeat(usize::from(cols - 20));
+            let body = format!("open folder/my-name{pad}/\r\nmy-archive{pad}/checksum/\r\nbundle{pad}/task-main.tar\r\n.gz");
+            let file = format!("folder/my-name{pad}/my-archive{pad}/checksum/bundle{pad}/task-main.tar.gz");
+            let hidden = format!(".hidden/repository{pad}");
+            for (text, row) in [
+                (format!("List of local files{pad}\r\n{body}"), 1),
+                (format!("{body}\r\n{hidden}\r\nNext results are ok"), 0),
+            ] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 6), cx));
+                view.update(cx, |view, _| {
+                    view.grid.borrow_mut().vt.write(text.as_bytes());
+                    check_path_cells(view, &[&file, &hidden], Some(&file),
+                        &[(row, 5, cols - 1), (row + 1, 0, cols - 1), (row + 2, 0, cols - 1), (row + 3, 0, 2)]);
+                    if row == 0 && cols == 20 {
+                        // The positions in the original query, before short breaks became optional.
+                        for (y, probe) in [(2, 27), (3, 19)] {
+                            let (_, query) = view.link_query(gpui::point(gpui::px(1.0), gpui::px((18 * y + 1) as f32)));
+                            assert_eq!(query.paths.get(probe - 1), Some(&file));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn following_globs_leave_room_for_earlier_files_in_both_probe_budgets(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-following-globs-{}", std::process::id()));
+        std::fs::create_dir(&cwd).unwrap();
+        let create = |name: &str| {
+            let path = cwd.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        create("next/0.jpg");
+        for cols in [20u16, 92] {
+            let pad = "x".repeat(usize::from(cols - 20));
+            let short = format!("bundle{pad}/task-main.tar");
+            let archive = format!("folder/my-name{pad}/my-archive{pad}/checksum/{short}.gz");
+            let hidden = format!(".hidden/repository{pad}");
+            create(&archive);
+            create(&hidden);
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 6), cx));
+            view.update(cx, |view, _| {
+                view.cwd = Some(cwd.clone());
+                let text = format!("open folder/my-name{pad}/\r\nmy-archive{pad}/checksum/\r\n{short}\r\n.gz\r\n{hidden}\r\nnext/*.jpg");
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                let expected = Some(Target::File(cwd.join(&archive)));
+                let spans = [(0, 5, cols - 1), (1, 0, cols - 1), (2, 0, cols - 1), (3, 0, 2)];
+                if cols == 20 {
+                    let (_, query) = view.link_query(gpui::point(gpui::px(1.0), gpui::px(37.0)));
+                    assert_eq!(query.paths.get(28), Some(&archive));
+                }
+                assert_eq!(file_hit(view, 0, 2).unwrap().0.native, expected);
+                let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                assert_eq!(file_hit(view, 0, 2).unwrap().0.handlers[0].1["raw"], archive);
+                create(&short);
+                for (row, first, last) in spans {
+                    for col in first..=last {
+                        let (click, underline) = file_hit(view, col, row).unwrap();
+                        assert_eq!(click.native, expected, "{cols} cols at {col},{row}");
+                        assert_eq!(click.handlers[0].1["raw"], archive);
+                        assert_eq!(click.handlers[0].1["path"], cwd.join(&archive).to_str().unwrap());
+                        assert_eq!(underline, spans);
+                    }
+                }
+            });
+        }
+        let file = "My Work/images/app.rs";
+        create(file);
+        create("dir/data.txt");
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write(b"see My Work/images/\r\napp.rs dir/*");
+            let spans = [(0, 4, 18), (1, 0, 5)];
+            for (row, first, last) in spans {
+                for col in first..=last {
+                    let (click, underline) = file_hit(view, col, row).unwrap();
+                    assert_eq!(click.native, Some(Target::File(cwd.join(file))));
+                    assert_eq!(underline, spans);
+                }
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn later_globs_never_displace_extensionless_or_dated_files(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-glob-order-{}", std::process::id()));
+        std::fs::create_dir(&cwd).unwrap();
+        let create = |name: &str| {
+            let path = cwd.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        for name in ["dir/one.png", "b/one.c", "next/1.jpg", ".hidden/repository"] { create(name); }
+        let mut check = |cols, text: &str, file: &str, spans: &[(u16, u16, u16)], probe: Option<usize>| {
+            create(file);
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 6), cx));
+            view.update(cx, |view, _| {
+                view.cwd = Some(cwd.clone());
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                let expected = Some(Target::File(cwd.join(file)));
+                if let Some(probe) = probe {
+                    let (_, query) = view.link_query(gpui::point(gpui::px(1.0), gpui::px(37.0)));
+                    assert_eq!(query.paths.get(probe - 1).map(String::as_str), Some(file));
+                }
+                assert_eq!(file_hit(view, spans[0].1, 0).unwrap().0.native, expected);
+                let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                for &(row, first, last) in spans {
+                    for col in first..=last {
+                        let (click, underline) = file_hit(view, col, row).unwrap();
+                        assert_eq!(click.native, expected, "{cols} cols at {col},{row}");
+                        assert_eq!(click.handlers[0].1["raw"], file);
+                        assert_eq!(click.handlers[0].1["path"], cwd.join(file).to_str().unwrap());
+                        assert_eq!(underline, spans);
+                    }
+                }
+            });
+        };
+        check(20, "see ./My Work/test/\r\nREADME dir/*", "./My Work/test/README", &[(0, 4, 18), (1, 0, 5)], None);
+        for cols in [20u16, 92] {
+            let pad = "x".repeat(usize::from(cols - 20));
+            let dir = format!("./long-folder{pad}/");
+            check(cols, &format!("open {dir}\r\nLICENSE dir/* b/*.c"), &format!("{dir}LICENSE"), &[(0, 5, cols - 2), (1, 0, 6)], None);
+            let short = format!("bundle{pad}/task-main.tar");
+            create(&short);
+            let file = format!("folder/my-name{pad}/my-archive{pad}/checksum/{short}.2026-12-28");
+            let body = format!("open folder/my-name{pad}/\r\nmy-archive{pad}/checksum/\r\n{short}\r\n.2026-12-28");
+            let spans = [(0, 5, cols - 1), (1, 0, cols - 1), (2, 0, cols - 1), (3, 0, 10)];
+            // On a wider screen the short repository row fits beside the date,
+            // so only its padded variant participates in the longer joins.
+            check(cols, &format!("{body}\r\n.hidden/repository\r\nopen next/*.jpg"), &file, &spans, Some(if cols == 20 { 31 } else { 19 }));
+            if cols == 92 {
+                create(&format!(".hidden/repository{pad}"));
+                check(cols, &format!("{body}\r\n.hidden/repository{pad}\r\nopen next/*.jpg"), &file, &spans, Some(31));
+            }
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn preceding_files_leave_room_for_a_spaced_path_broken_at_a_slash(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for (cols, gutter) in [(20u16, ""), (22, "│ "), (22, "> "), (92, ""), (92, "│ "), (92, "> ")] {
+            let indent = if gutter.is_empty() { 0 } else { 2 };
+            let pad = "x".repeat(usize::from(cols - 20 - indent));
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 6), cx));
+            view.update(cx, |view, _| {
+                let entries = ["another-dir", "third-layer", "files-layer"].map(|dir| format!(".config/{dir}{pad}"));
+                let file = format!("My Work{pad}/images/report{pad}-shapes.png");
+                let mut files = entries.iter().map(String::as_str).collect::<Vec<_>>();
+                let text = format!("{gutter}{}\r\n{gutter}open My Work{pad}/images/\r\n{gutter}report{pad}-shapes.png", files.join(&format!("\r\n{gutter}")));
+                files.push(&file);
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                for (row, entry) in entries.iter().enumerate() {
+                    check_path_cells(view, &files, Some(entry), &[(row as u16, indent, cols - 2)]);
+                }
+                check_path_cells(view, &files, Some(&file), &[(3, indent + 5, cols - 1), (4, indent, cols - 4)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn mixed_hyphen_breaks_keep_all_68_path_cells_within_the_probe_budget(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 9), cx));
+        view.update(cx, |view, _| {
+            let entries = [".config/project-dir", ".config/another-dir", ".config/third-layer", ".config/files-layer"];
+            let text = format!("{}\r\n/tmp/My Folder/Sub-\r\nLast Part/Images-\r\nNew Project/A-\r\nDoc/three pics.png", entries.join("\r\n"));
+            view.grid.borrow_mut().vt.write(text.as_bytes());
+            for file in [
+                "/tmp/My Folder/Sub-Last Part/Images- New Project/A- Doc/three pics.png",
+                "/tmp/My Folder/Sub- Last Part/Images- New Project/A- Doc/three pics.png",
+            ] {
+                let mut files = entries.to_vec();
+                files.push(file);
+                check_path_cells(view, &files, Some(file), &[(4, 0, 18), (5, 0, 16), (6, 0, 13), (7, 0, 17)]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn quoted_shell_commands_keep_verified_files_before_a_glob(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-shell-glob-{}", std::process::id()));
+        std::fs::create_dir_all(cwd.join("docs")).unwrap();
+        std::fs::write(cwd.join("README.md"), "").unwrap();
+        for cols in [60, 92] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+            view.update(cx, |view, _| {
+                view.cwd = Some(cwd.clone());
+                view.grid.borrow_mut().vt.write(b"sh -c 'cat ./README.md ./docs/*.md'");
+                for handlers in [false, true] {
+                    if handlers {
+                        let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                        view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                    }
+                    for col in 11..=21 {
+                        let (click, spans) = file_hit(view, col, 0).unwrap();
+                        assert_eq!(click.native, Some(Target::File(cwd.join("README.md"))));
+                        assert_eq!(spans, [(0, 11, 21)]);
+                        if handlers { assert_eq!(click.handlers[0].1["raw"], "./README.md"); }
+                    }
+                }
+            });
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn quoted_relative_segments_keep_the_original_join_over_a_same_named_file(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-relative-segments-{}", std::process::id()));
+        for cols in [16, 18, 92] {
+            // Keep the first row at the original right-edge threshold.
+            let prefix = if cols == 18 { "open  \"" } else { "open \"" };
+            let dir = if cols == 92 { format!("./{}/src/", "p".repeat(76)) } else { "./docs/".to_owned() };
+            std::fs::create_dir_all(cwd.join(&dir)).unwrap();
+            for name in ["./README.md", "../README.md"] {
+                let path = format!("{dir}{name}");
+                std::fs::write(cwd.join("README.md"), "").unwrap();
+                std::fs::write(cwd.join(&path), "").unwrap();
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+                view.update(cx, |view, _| {
+                    view.cwd = Some(cwd.clone());
+                    let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                    view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                    view.grid.borrow_mut().vt.write(format!("{prefix}{dir}\r\n{name}\"").as_bytes());
+                    let spans = [(0, prefix.len() as u16, (prefix.len() + dir.len() - 1) as u16), (1, 0, name.len() as u16 - 1)];
+                    for (row, first, last) in spans {
+                        for col in first..=last {
+                            let (click, underline) = file_hit(view, col, row).unwrap();
+                            assert_eq!(click.native, Some(Target::File(cwd.join(&path))), "{cols} columns at {col},{row}");
+                            assert_eq!(click.handlers[0].1["raw"], path);
+                            assert_eq!(underline, spans);
+                        }
+                    }
+                });
+            }
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn gutter_commands_preserve_each_verified_argument(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for gutter in ["│ ", "> "] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+            view.update(cx, |view, _| {
+                view.grid.borrow_mut().vt.write(format!("{gutter}open ./defaults/\r\n{gutter}cat notes.md").as_bytes());
+                let files = ["./defaults/", "notes.md", "./defaults/cat notes.md", "./defaults/cat"];
+                check_path_cells(view, &files, Some(files[0]), &[(0, 7, 17)]);
+                check_path_cells(view, &files, Some(files[1]), &[(1, 6, 13)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn quoted_query_uris_survive_an_unrelated_following_row(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        for uri in ["file:/tmp/report?x=1", "mailto:me@ex.org?body=see/docs?x=1", "ssh:user@example.org/repo?x=1"] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (32, 4), cx));
+            view.update(cx, |view, _| {
+                view.grid.borrow_mut().vt.write(format!("echo \"링크 {uri}\"\r\nthen echo ok").as_bytes());
+                let end = 11 + uri.len() as u16 - 1;
+                let mut spans = vec![(0, 11, end.min(31))];
+                if end >= 32 { spans.push((1, 0, end - 32)); }
+                for offset in 11..=end {
+                    let (click, underline) = file_hit(view, offset % 32, offset / 32).unwrap();
+                    assert_eq!(click.native, Some(Target::Url(uri.into())));
+                    assert_eq!(underline, spans);
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn explicit_roots_preserve_edge_joins_but_add_no_new_short_joins(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for cols in [15, 19, 64, 92, 189] {
+            let dir = if cols < 20 { "./defaults/" } else { "./projects/subproject-with-readme/docs/user-guides/production-setup/instructions/v2/" };
+            let file = "./README.md";
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 4), cx));
+            view.update(cx, |view, _| {
+                let joined = format!("{dir}{file}");
+                let files = [dir, file, &joined];
+                view.grid.borrow_mut().vt.write(format!("{dir}\r\n{file}").as_bytes());
+                let spans = if cols == 64 { vec![(0, 0, 63), (1, 0, 19)] } else { vec![(0, 0, dir.len() as u16 - 1)] };
+                if cols == 15 {
+                    check_path_cells(view, &files, Some(&joined), &[(0, 0, 10), (1, 0, 10)]);
+                    return;
+                }
+                check_path_cells(view, &files, Some(dir), &spans);
+                check_path_cells(view, &files, Some(file), &[(spans.len() as u16, 0, 10)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn absolute_paths_after_short_rows_stay_separate_but_edge_segments_still_join(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let wide = "p".repeat(80);
+        for (cols, name) in [(16, "rootfs"), (16, "pppppppp"), (18, "pppppp-"), (18, "pppppp_"), (20, "pppppppp"), (92, wide.as_str())] {
+            for suffix in ["", "/"] {
+                let dir = format!("./{name}{suffix}");
+                for file in ["/etc/hosts", "/custom/hosts"] {
+                    let joined = format!("{dir}{file}");
+                    let files = [dir.as_str(), file, joined.as_str()];
+                    let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+                    view.update(cx, |view, _| {
+                        view.grid.borrow_mut().vt.write(format!("{dir}\r\n{file}").as_bytes());
+                        check_path_cells(view, &files, Some(&dir), &[(0, 0, dir.len() as u16 - 1)]);
+                        check_path_cells(view, &files, Some(file), &[(1, 0, file.len() as u16 - 1)]);
+                    });
+                }
+            }
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        view.update(cx, |view, _| {
+            let file = "./12345678901234/segment/next.rs";
+            view.grid.borrow_mut().vt.write(b"./12345678901234\r\n/segment/next.rs");
+            check_path_cells(view, &[file], Some(file), &[(0, 0, 15), (1, 0, 15)]);
+        });
+    }
+
+    #[gpui::test]
+    fn repeated_gutters_allow_a_dot_directory_to_continue(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for gutter in ["│ ", "> "] {
+            for (cols, head) in [(20, "/tmp/abcdef/.hc"), (20, "./abcdefghi/.hc"), (22, "./abcdefghi/.hc"), (23, "./abcdefghi/.hc")] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+                view.update(cx, |view, _| {
+                    let file = format!("{head}runs/file.rs");
+                    view.grid.borrow_mut().vt.write(format!("{gutter}{head}\r\n{gutter}runs/file.rs").as_bytes());
+                    check_path_cells(view, &[&file], Some(&file), &[(0, 2, 16), (1, 2, 13)]);
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn either_side_of_a_gutter_dotfile_can_keep_both_rows_independent(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let root = std::env::temp_dir().join(format!("herdr-independent-dotfiles-{}", std::process::id()));
+        for (i, (left, right, has_left, has_right)) in [
+            ("./repo/.env", "sub/x.rs", true, false),
+            ("./repo/.env", "sub/x.rs", false, true),
+            ("./repo/.env", "sub/x.rs", true, true),
+            ("./repo/.git", "hub/workflows/ci.yml", true, false),
+        ].into_iter().enumerate() {
+            let cwd = root.join(i.to_string());
+            let create = |name: &str| {
+                let file = cwd.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "").unwrap();
+            };
+            create(&format!("{left}{right}"));
+            if left.ends_with(".git") { std::fs::create_dir(cwd.join(left)).unwrap(); }
+            else if has_left { create(left); }
+            if has_right { create(right); }
+            let command = if i == 3 { "open" } else { "cat" };
+            for gutter in ["│ ", "> "] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (22, 3), cx));
+                view.update(cx, |view, _| {
+                    view.cwd = Some(cwd.clone());
+                    let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                    view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                    view.grid.borrow_mut().vt.write(format!("{gutter}{command} {left}\r\n{gutter}{right}").as_bytes());
+                    for (row, first, name, exists) in [(0, 3 + command.len() as u16, left, has_left), (1, 2, right, has_right)] {
+                        let last = first + name.len() as u16 - 1;
+                        for col in first..=last {
+                            let (click, spans) = file_hit(view, col, row).unwrap();
+                            assert_eq!(click.native, exists.then(|| Target::File(cwd.join(name))));
+                            assert_eq!(click.handlers[0].1["raw"], name);
+                            assert_eq!(click.handlers[0].1["path"].is_null(), !exists);
+                            assert_eq!(spans, [(row, first, last)]);
+                        }
+                    }
+                });
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn gutter_checks_never_replace_a_damaged_or_missing_file_mark(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let root = std::env::temp_dir().join(format!("herdr-gutter-marks-{}", std::process::id()));
+        let names = ["./repo/.env", "sub/x.rs"];
+        let url = "https://herdr.dev";
+        let mark = |uri: &str, name: &str| format!("\x1b]8;;{uri}\x1b\\{name}\x1b]8;;\x1b\\");
+        for marked in [0, 1] {
+            let cwd = root.join(marked.to_string());
+            let neighbor = cwd.join(names[1 - marked]);
+            std::fs::create_dir_all(neighbor.parent().unwrap()).unwrap();
+            std::fs::write(&neighbor, "").unwrap();
+            let slash = if cfg!(windows) { "/" } else { "" };
+            let base = format!("file://{slash}{}", cwd.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (22, 3), cx));
+            view.update(cx, |view, _| {
+                view.cwd = Some(cwd.clone());
+                let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."},{"kind":"url","pattern":"."}])).unwrap();
+                view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                for gutter in ["│ ", "> "] {
+                    for suffix in ["bad\u{fffd}", "missing.md"] {
+                        let uri = format!("{base}/{suffix}");
+                        for adjacent_url in [false, true] {
+                            let mut labels = names.map(str::to_owned);
+                            labels[marked] = mark(&uri, names[marked]);
+                            if adjacent_url { labels[1 - marked] = mark(url, names[1 - marked]); }
+                            let text = format!("\x1b[H\x1b[2J{gutter}cat {}\r\n{gutter}{}", labels[0], labels[1]);
+                            view.grid.borrow_mut().vt.write(text.as_bytes());
+                            for (row, first, last) in [(0, 6, 16), (1, 2, 9)] {
+                                for col in first..=last {
+                                    let hit = file_hit(view, col, row);
+                                    if row as usize == marked && suffix.contains('\u{fffd}') {
+                                        assert!(hit.is_none(), "{text:?} at {col},{row}");
+                                        continue;
+                                    }
+                                    let (click, spans) = hit.unwrap();
+                                    assert_eq!(spans, [(row, first, last)]);
+                                    if row as usize == marked {
+                                        assert_eq!(click.native, Some(Target::Url(uri.clone())));
+                                        assert_eq!(click.handlers[0].1, json!({"kind":"file","raw":uri,"path":null}));
+                                    } else if adjacent_url {
+                                        assert_eq!(click.native, Some(Target::Url(url.into())));
+                                        assert_eq!(click.handlers[0].1["raw"], url);
+                                    } else {
+                                        assert_eq!(click.native, Some(Target::File(neighbor.clone())));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn repeated_gutters_keep_independent_hidden_files_separate(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for gutter in ["│ ", "> "] {
+            for second in [".example", "sub/x.rs"] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+                view.update(cx, |view, _| {
+                    let joined = format!("./repo/.env{second}");
+                    let files = ["./repo/.env", second, &joined];
+                    view.grid.borrow_mut().vt.write(format!("{gutter}./repo/.env\r\n{gutter}{second}").as_bytes());
+                    check_path_cells(view, &files, Some(files[0]), &[(0, 2, 12)]);
+                    check_path_cells(view, &files, Some(second), &[(1, 2, 9)]);
+                });
+            }
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (23, 3), cx));
+            view.update(cx, |view, _| {
+                let files = ["./long-project/.git", "./long-project/.gitignore"];
+                view.grid.borrow_mut().vt.write(format!("{gutter}./long-project/.git\r\n{gutter}ignore").as_bytes());
+                check_path_cells(view, &files, Some(files[0]), &[(0, 2, 20)]);
+                check_path_cells(view, &files, None, &[(1, 2, 7)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn quoted_file_commands_keep_the_argument_across_a_directory_break(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let dir = "./image/mockups/";
+        let literal = "./image/mockups/1*.png";
+        let files = [dir, literal];
+        for gutter in ["│ ", "> "] {
+            for n in [1, 2] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+                view.update(cx, |view, _| {
+                    view.grid.borrow_mut().vt.write(format!("{gutter}open ./image/\r\n{gutter}mockups/{n}*.png").as_bytes());
+                    check_path_cells(view, &["./image/", dir, literal], Some("./image/"), &[(0, 7, 14)]);
+                    if n == 1 {
+                        check_path_cells(view, &files, Some(literal), &[(0, 7, 14), (1, 2, 15)]);
+                    } else {
+                        check_path_cells(view, &files, Some(dir), &[(0, 7, 14), (1, 2, 9)]);
+                        check_path_cells(view, &files, None, &[(1, 10, 15)]);
+                    }
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn quoted_file_commands_keep_the_same_target_across_three_rows(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let dir = "./image/mockups/another/";
+        let file = "./image/mockups/another/file.png";
+        let literal = "./image/mockups/another/1*.png";
+        let files = [dir, file, literal];
+        for gutter in ["│ ", "> "] {
+            for (leaf, expected, last) in [("file.png", file, 17), ("1*.png", literal, 15), ("2*.png", dir, 9)] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 4), cx));
+                view.update(cx, |view, _| {
+                    let text = format!("{gutter}open ./image/\r\n{gutter}mockups/\r\n{gutter}another/{leaf}");
+                    view.grid.borrow_mut().vt.write(text.as_bytes());
+                    check_path_cells(view, &["./image/", dir, file, literal], Some("./image/"), &[(0, 7, 14)]);
+                    check_path_cells(view, &files, Some(expected), &[(0, 7, 14), (1, 2, 9), (2, 2, last)]);
+                    if expected == dir { check_path_cells(view, &files, None, &[(2, 10, 15)]); }
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn glob_parents_follow_regular_joins_and_replay_with_the_winning_detector(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (16, 3), cx));
+        view.update(cx, |view, _| {
+            // The plain glob and the joined glob both find the same parent.
+            // The first wins the tie and must be replayed as a glob.
+            view.grid.borrow_mut().vt.write(b"open ./images/0*\r\nnext");
+            let (_, query) = view.link_query(gpui::point(gpui::px(46.0), gpui::px(1.0)));
+            let probe = |raw: &str| query.paths.iter().position(|p| p == raw).unwrap();
+            assert!(probe("./images/0*next") < probe("./images/"));
+            check_path_cells(view, &["./images/"], Some("./images/"), &[(0, 5, 13)]);
+        });
+    }
+
+    #[gpui::test]
+    fn quoted_url_queries_keep_the_native_url_and_handler_without_file_probes(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::{AppContext, point, px};
+        let url = "https://example.org/file?x=1";
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 5), cx));
+        view.update(cx, |view, _| {
+            let text = format!("echo \"링크 {url}\"\r\nsh -c 'curl {url}'\r\n\"see {url}\"\r\n\"{url}\"");
+            view.grid.borrow_mut().vt.write(text.as_bytes());
+            for handlers in [false, true] {
+                if handlers {
+                    let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"url","pattern":"."}])).unwrap();
+                    view.link_handlers.borrow_mut().push(("browser".into(), rules.into()));
+                }
+                for (row, first) in [(0, 11), (1, 12), (2, 5), (3, 1)] {
+                    let last = first + url.len() as u16 - 1;
+                    for col in first..=last {
+                        let (click, spans) = file_hit(view, col, row).unwrap();
+                        assert_eq!(click.native, Some(Target::Url(url.into())));
+                        assert_eq!(spans, [(row, first, last)]);
+                        if handlers { assert_eq!(click.handlers[0].1, json!({"kind":"url","raw":url,"url":url})); }
+                        let (_, query) = view.link_query(point(px(9.0 * f32::from(col) + 1.0), px(18.0 * f32::from(row) + 1.0)));
+                        assert_eq!(query.paths, [url]);
+                    }
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn hard_wrapped_quoted_globs_discard_only_partial_glob_fallbacks(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let dir = "My Work/images/";
+        let file = "My Work/images/0*.png";
+        let short = "Work/images/0*.png";
+        for (cols, gutter, x) in [(20, "", 0), (22, "│ ", 2)] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+            view.update(cx, |view, _| {
+                let text = format!("{gutter}open \"My\r\n{gutter}{short}\"");
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                let first = (0, x + 6, x + 7);
+                let full = [first, (1, x, x + 17)];
+                check_path_cells(view, &["Work/images/"], None, &full);
+                check_path_spans(view, &[dir, short], Some(dir), &[first], &[first, (1, x, x + 11)]);
+                check_path_cells(view, &[dir, short], Some(short), &[(1, x, x + 17)]);
+                check_path_cells(view, &[dir], Some(dir), &[first, (1, x, x + 11)]);
+                check_path_cells(view, &[dir], None, &[(1, x + 12, x + 17)]);
+                check_path_cells(view, &[dir, short, file], Some(file), &full);
+            });
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (16, 4), cx));
+        view.update(cx, |view, _| {
+            view.grid.borrow_mut().vt.write(b"open \"./My Work/\r\nimages/deep/\r\n0*.png\"");
+            let spans = [(0, 6, 15), (1, 0, 11), (2, 0, 5)];
+            check_path_cells(view, &["images/deep/"], None, &spans);
+            let full = "./My Work/images/deep/0*.png";
+            check_path_cells(view, &["images/deep/", full], Some(full), &spans);
+            view.grid.borrow_mut().vt.write(b"\x1b[H\x1b[2Jopen \"./My Work/\r\nimages/docs.md\"\r\n/0*.png");
+            let verified = "./My Work/images/docs.md";
+            check_path_cells(view, &[verified], Some(verified), &[(0, 6, 15), (1, 0, 13)]);
+        });
+    }
+
+    #[gpui::test]
+    fn quoted_globs_preserve_verified_files_at_the_same_start_or_before_a_break(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-quoted-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(cwd.join("My Work")).unwrap();
+        std::fs::write(cwd.join("My Work/docs.md"), "").unwrap();
+        std::fs::write(cwd.join("Project"), "").unwrap();
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 2), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let arg = "./Project Work/images/0*.png";
+            view.grid.borrow_mut().vt.write(format!("open \"{arg}\"").as_bytes());
+            for col in 6..=14 {
+                let (click, spans) = file_hit(view, col, 0).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join("Project"))));
+                assert_eq!(spans, [(0, 6, 14)]);
+            }
+            for col in 15..6 + arg.len() as u16 { assert!(file_hit(view, col, 0).is_none(), "col {col}"); }
+        });
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (22, 3), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let slash = if cfg!(windows) { "/" } else { "" };
+            let base = format!("file://{slash}{}", cwd.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+            for uri in ["", &format!("{base}/missing\u{fffd}"), &format!("{base}/missing.md")] {
+                let name = "My Work/docs.md";
+                let label = if uri.is_empty() { name.into() } else { format!("\x1b]8;;{uri}\x1b\\{name}\x1b]8;;\x1b\\") };
+                view.grid.borrow_mut().vt.write(format!("\x1b[H\x1b[2Jopen \"{label}\"\r\n/0*.png").as_bytes());
+                for col in 6..=20 {
+                    let (click, spans) = file_hit(view, col, 0).unwrap();
+                    assert_eq!(click.native, Some(Target::File(cwd.join(name))));
+                    assert_eq!(spans, [(0, 6, 20)]);
+                }
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn quoted_globs_use_only_the_whole_argument_and_spaced_literals_win(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let literal = "My Work/images/0*.png";
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        view.update(cx, |view, _| {
+            view.grid.borrow_mut().vt.write(b"open My Work/ima\r\nges/0*.png foo.md");
+            check_path_cells(view, &[literal, "Work/images/", "foo.md"], Some(literal), &[(0, 5, 15), (1, 0, 9)]);
+        });
+        for quote in ['"', '\''] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 4), cx));
+            view.update(cx, |view, _| {
+                let dir = "Release 1.0 Images/";
+                let versioned = "Release 1.0 Images/0*.png";
+                let text = format!("open {quote}{literal}{quote}\r\nopen {quote}{versioned}{quote}");
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                check_path_cells(view, &["Work/images/"], None, &[(0, 6, 26)]);
+                check_path_cells(view, &["My Work/images/", "Work/images/"], Some("My Work/images/"), &[(0, 6, 20)]);
+                let inner = "Work/images/0*.png";
+                check_path_spans(view, &["My Work/images/", inner], Some("My Work/images/"), &[(0, 6, 8)], &[(0, 6, 20)]);
+                check_path_cells(view, &["My Work/images/", inner], Some(inner), &[(0, 9, 26)]);
+                check_path_cells(view, &["My Work/images/", inner, literal], Some(literal), &[(0, 6, 26)]);
+                check_path_cells(view, &[dir, "Images/"], Some(dir), &[(1, 6, 24)]);
+                check_path_cells(view, &[dir, "Images/"], None, &[(1, 25, 30)]);
+                check_path_cells(view, &[dir, "Images/", versioned], Some(versioned), &[(1, 6, 30)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn glob_literals_cover_the_leaf_but_parent_fallback_stops_at_the_separator(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 5), cx));
+        view.update(cx, |view, _| {
+            view.grid.borrow_mut().vt.write(b"open images/*\r\nopen \"My Work/images/*\"\r\nopen \"Terry's Work/images/0*.png\"");
+            for (row, start, name) in [(0, 5, "images/*"), (1, 6, "My Work/images/*"), (2, 6, "Terry's Work/images/0*.png")] {
+                let parent = &name[..=name.rfind('/').unwrap()];
+                let end = start + name.len() as u16 - 1;
+                let leaf = start + parent.len() as u16;
+                check_path_cells(view, &[name, parent], Some(name), &[(row, start, end)]);
+                check_path_cells(view, &[parent], Some(parent), &[(row, start, leaf - 1)]);
+                check_path_cells(view, &[parent], None, &[(row, leaf, end)]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    #[cfg(unix)] // Windows cannot create filenames containing a literal asterisk.
+    fn literal_asterisk_files_and_missing_patterns_keep_their_handler_text(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-literal-asterisks-{}", std::process::id()));
+        let names = ["images/*", "My Work/images/*", "Terry's Work/images/0*.png", "My Work/images/0*.png"];
+        for name in &names[..3] {
+            let path = cwd.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 5), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+            view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+            let text = names.map(|name| if name.contains(' ') { format!("open \"{name}\"") } else { format!("open {name}") });
+            view.grid.borrow_mut().vt.write(text.join("\r\n").as_bytes());
+            view.grid.borrow_mut().vt.write(b"\r\nopen \"My Work/images/1*.png\"");
+            for col in 6..=20 {
+                let (click, spans) = file_hit(view, col, 3).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join("My Work/images"))));
+                assert_eq!(click.handlers[0].1["raw"], "My Work/images/");
+                assert_eq!(spans, [(3, 6, 20)]);
+            }
+            for col in 21..=26 {
+                let (click, spans) = file_hit(view, col, 4).unwrap();
+                assert_eq!(click.native, None);
+                assert_eq!(click.handlers[0].1, json!({"kind":"file", "raw":"Work/images/1*.png", "path":null}));
+                assert_eq!(spans, [(4, 9, 26)]);
+            }
+            std::fs::write(cwd.join(names[3]), "").unwrap();
+            for (row, name) in names.iter().enumerate() {
+                let row = row as u16;
+                let start = if row == 0 { 5 } else { 6 };
+                let end = start + name.len() as u16 - 1;
+                for col in start..=end {
+                    let (click, spans) = file_hit(view, col, row).unwrap();
+                    assert_eq!(click.native, Some(Target::File(cwd.join(name))));
+                    assert_eq!(click.handlers[0].1["raw"], *name);
+                    assert_eq!(spans, [(row, start, end)]);
+                }
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn quoted_directory_globs_require_the_full_directory_and_underline_only_its_text(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-quoted-dirs-{}", std::process::id()));
+        std::fs::create_dir_all(cwd.join("Work/images")).unwrap();
+        std::fs::create_dir_all(cwd.join("My Work")).unwrap();
+        std::fs::write(cwd.join("My Work/docs.md"), "").unwrap();
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 5), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write(b"open \"My Work/images\"/0*.png\r\nopen \"My Work/images/\"0*.png\r\nopen \"My Work/docs.md\"/0*.png");
+            for row in 0..=1 {
+                for col in 5..=27 {
+                    assert!(file_hit(view, col, row).is_none(), "wrong directory at {col},{row}");
+                }
+            }
+            for col in 6..=20 {
+                let (click, spans) = file_hit(view, col, 2).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join("My Work/docs.md"))));
+                assert_eq!(spans, [(2, 6, 20)]);
+            }
+            let dir = cwd.join("My Work/images");
+            std::fs::create_dir(&dir).unwrap();
+            let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"^My Work/images/?"}])).unwrap();
+            view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+            for (row, last) in [(0, 19), (1, 20)] {
+                for col in 5..=27 {
+                    let hit = file_hit(view, col, row);
+                    if (6..=last).contains(&col) {
+                        let (click, underline) = hit.unwrap();
+                        assert_eq!(click.native, Some(Target::File(dir.clone())));
+                        assert_eq!(click.handlers[0].1["raw"], if row == 0 { "My Work/images" } else { "My Work/images/" });
+                        assert_eq!(underline, [(row, 6, last)]);
+                    } else {
+                        assert!(hit.is_none(), "outside directory at {col},{row}");
+                    }
+                }
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn file_commands_keep_verified_dotfiles_separate_and_join_unfinished_directories(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for gutter in ["│ ", "> "] {
+            for (command, start) in [("cat", 6), ("open", 7)] {
+                let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (22, 5), cx));
+                view.update(cx, |view, _| {
+                    let text = format!("{gutter}{command} ./repo/.env\r\n{gutter}sub/x.rs\r\n\r\n{gutter}{command} /tmp/abcdef/.hc\r\n{gutter}runs/file.rs");
+                    view.grid.borrow_mut().vt.write(text.as_bytes());
+                    let files = ["./repo/.env", "sub/x.rs", "./repo/.envsub/x.rs", "/tmp/abcdef/.hcruns/file.rs"];
+                    check_path_cells(view, &files, Some(files[0]), &[(0, start, start + 10)]);
+                    check_path_cells(view, &files, Some(files[1]), &[(1, 2, 9)]);
+                    check_path_cells(view, &files, Some(files[3]), &[(3, start, start + 14), (4, 2, 13)]);
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn glob_parents_must_be_directories_and_missing_files_keep_the_original_handler(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-glob-parent-{}", std::process::id()));
+        std::fs::create_dir_all(cwd.join("mockups")).unwrap();
+        std::fs::write(cwd.join("docs.md"), "").unwrap();
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 4), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            let names = ["./docs.md/0*.png", "./docs.md/0?.png", "./mockups/0*.png"];
+            view.grid.borrow_mut().vt.write(names.map(|name| format!("open {name}")).join("\r\n").as_bytes());
+            for handlers in [false, true] {
+                if handlers {
+                    let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+                    view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+                }
+                for (row, name) in names[..2].iter().enumerate() {
+                    let row = row as u16;
+                    for col in 5..=20 {
+                        let hit = file_hit(view, col, row);
+                        if handlers {
+                            let (click, spans) = hit.unwrap();
+                            assert_eq!(click.native, None);
+                            assert_eq!(click.handlers[0].1, json!({"kind":"file", "raw":name, "path":null}));
+                            assert_eq!(spans, [(row, 5, 20)]);
+                        } else {
+                            assert!(hit.is_none(), "{name} at {col}");
+                        }
+                    }
+                }
+                for col in 5..=14 {
+                    let (click, spans) = file_hit(view, col, 2).unwrap();
+                    assert_eq!(click.native, Some(Target::File(cwd.join("mockups"))));
+                    assert_eq!(spans, [(2, 5, 14)]);
+                    if handlers { assert_eq!(click.handlers[0].1["raw"], "./mockups/"); }
+                }
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg(unix)]
+    fn quoted_directory_and_unquoted_glob_probe_one_literal_before_the_folder(cx: &mut gpui::TestAppContext) {
+        use crate::links::{Rule, Target};
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-quoted-tails-{}", std::process::id()));
+        let dir = cwd.join("My Work/images");
+        std::fs::create_dir_all(&dir).unwrap();
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 4), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write(b"open \"My Work/images/\"0*.png\r\nopen \"My Work/images\"/0*.png\r\nopen \"My Work/images/\"*");
+            let cases = [(0, 20, 27, "0*.png"), (1, 19, 27, "0*.png"), (2, 20, 22, "*")];
+            for (row, last, end, _) in cases {
+                for col in 6..=last {
+                    let (click, spans) = file_hit(view, col, row).unwrap();
+                    assert_eq!(click.native, Some(Target::File(dir.clone())));
+                    assert_eq!(spans, [(row, 6, last)]);
+                }
+                for col in last + 1..=end { assert!(file_hit(view, col, row).is_none()); }
+            }
+            for leaf in ["0*.png", "*"] { std::fs::write(dir.join(leaf), "").unwrap(); }
+            let rules: Vec<Rule> = serde_json::from_value(json!([{"kind":"file","pattern":"."}])).unwrap();
+            view.link_handlers.borrow_mut().push(("editor".into(), rules.into()));
+            for (row, _, end, leaf) in cases {
+                for col in 6..=end {
+                    let (click, spans) = file_hit(view, col, row).unwrap();
+                    assert_eq!(click.native, Some(Target::File(dir.join(leaf))));
+                    assert_eq!(click.handlers[0].1["raw"], format!("My Work/images/{leaf}"));
+                    assert_eq!(spans, [(row, 6, end)]);
+                }
+            }
+            // A verified standalone match still wins over any glob fallback.
+            std::fs::write(cwd.join("0*.png"), "").unwrap();
+            for col in 22..=27 {
+                let (click, spans) = file_hit(view, col, 0).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join("0*.png"))));
+                assert_eq!(spans, [(0, 22, 27)]);
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg(unix)]
+    fn a_trailing_backslash_is_a_literal_filename_character_on_unix(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::AppContext;
+        let cwd = std::env::temp_dir().join(format!("herdr-backslash-{}", std::process::id()));
+        let name = r"C:/media/file\";
+        std::fs::create_dir_all(cwd.join("C:/media")).unwrap();
+        std::fs::write(cwd.join(name), "").unwrap();
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (55, 2), cx));
+        view.update(cx, |view, _| {
+            view.cwd = Some(cwd.clone());
+            view.grid.borrow_mut().vt.write(format!("open '{name}'").as_bytes());
+            for col in 6..=19 {
+                let (click, spans) = file_hit(view, col, 0).unwrap();
+                assert_eq!(click.native, Some(Target::File(cwd.join(name))));
+                assert_eq!(spans, [(0, 6, 19)]);
+            }
+        });
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[gpui::test]
+    fn glob_fallback_does_not_use_a_sentence_closing_asterisk(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (60, 6), cx));
+        view.update(cx, |view, _| {
+            let lines = [
+                "*참고 ./defaults/missing.md*", "*see ./defaults/missing.md*", "open ./defaults/missing.md*",
+                "see *bold* and ./defaults/0*", "see **bold** and ./defaults/0*",
+            ];
+            view.grid.borrow_mut().vt.write(lines.join("\r\n").as_bytes());
+            let dir = "./defaults/";
+            check_path_cells(view, &[dir], None, &[(0, 6, 27), (1, 5, 26)]);
+            for (row, first) in [(2, 5), (3, 15), (4, 17)] {
+                check_path_cells(view, &[dir], Some(dir), &[(row, first, first + 10)]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn glob_fallback_ignores_emphasis_punctuation_and_unrelated_lines(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        for (cols, text, start) in [
+            (40, "*./defaults/gone.md*", 1),
+            (40, "*./defaults/gone.md*.", 1),
+            (40, "*./defaults/gone.md*입니다.", 1),
+            (40, "see ./defaults/missing.md?", 4),
+            (40, "see ./defaults/missing.md??", 4),
+            (40, "see ./defaults/missing??", 4),
+            (40, "see ./defaults/missing.md?!", 4),
+            (40, "│ see ./defaults/missing.md?", 6),
+            (40, "open ./defaults/missing.md?.", 5),
+            (40, "open ./defaults/**.png", 5),
+            (27, "see ./defaults/missing.md??\r\nand then", 4),
+            (27, "*./defaults/gone.md*입니다.\r\nand then", 1),
+            (25, "see ./defaults/missing.md\r\nok?", 4),
+            (22, "see ./defaults/missing\r\n*italic*", 4),
+            (16, "see ./defaults/0\r\n*.png", 4),
+        ] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+            view.update(cx, |view, _| {
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                check_path_cells(view, &["./defaults/", "*./defaults/"], None, &[(0, start, start + 10)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn glob_fallback_recognizes_commands_and_split_star_extensions(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let dir = "./defaults/";
+        for (cols, text, start) in [
+            (40, "open ./defaults/icon.jp?", 5),
+            (40, "│ open ./defaults/icon.jp?", 7),
+            (40, "> open ./defaults/icon.jp?", 7),
+            (40, "see ./defaults/0?.png", 4),
+            (40, "open ./defaults/0*", 5),
+            (16, "see ./defaults/0*.png", 4), // A terminal wrap doesn't split the leaf.
+        ] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+            view.update(cx, |view, _| {
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                check_path_cells(view, &[dir], Some(dir), &[(0, start, start + 10)]);
+            });
+        }
+        for gutter in ["", "│ ", "> "] {
+            let indent = if gutter.is_empty() { 0 } else { 2 };
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (17 + indent, 3), cx));
+            view.update(cx, |view, _| {
+                let literal = "./defaults/0*.png";
+                view.grid.borrow_mut().vt.write(format!("{gutter}open ./defaults/0\r\n{gutter}*.png").as_bytes());
+                check_path_cells(view, &[dir], Some(dir), &[(0, indent + 5, indent + 15)]);
+                check_path_cells(view, &[dir], None, &[(0, indent + 16, indent + 16), (1, indent, indent + 4)]);
+                check_path_cells(view, &[dir, literal], Some(literal), &[(0, indent + 5, indent + 16), (1, indent, indent + 4)]);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn glob_break_offsets_are_relative_to_the_visible_text_between_osc8_marks(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let mark = "\x1b]8;;https://herdr.dev\x1b\\한글\x1b]8;;\x1b\\";
+        let dir = "./한글/";
+        for (cols, text, start, expected) in [
+            (22, "see ./한글/missing\r\n*italic*", 8, None),
+            (17, "open ./한글/0\r\n*.png", 9, Some(dir)),
+        ] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (cols, 3), cx));
+            view.update(cx, |view, _| {
+                view.grid.borrow_mut().vt.write(format!("{mark}{text}{mark}").as_bytes());
+                check_path_cells(view, &[dir], expected, &[(0, start, start + 6)]);
+            });
+        }
     }
 
     #[gpui::test]

@@ -1213,6 +1213,8 @@ Each mod gets the link kind from its first matching rule. Plain paths use the
 native diagnostic suffix fallback. For local terminals Herdr also checks
 bare filenames with extensions, paths with spaces and Windows drive paths
 such as `C:\work\notes.md`. These extra matches require a verified file.
+Clicking the directory in a glob such as `mockups/0*.png` opens that folder
+when the literal filename is missing. Herdr never expands the glob.
 Remote terminals and unresolved paths use the original URL and path patterns.
 If a local OSC 8 file URI cannot be verified, Herdr tries the visible text,
 including wrapped lines, for a verified file. Without one, a damaged local

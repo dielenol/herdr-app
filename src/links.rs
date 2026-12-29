@@ -69,8 +69,173 @@ pub fn trailing_text(raw: &str, at: usize) -> bool {
         || raw[..end].rsplit(' ').skip(1).any(|word| ascii_extension(without_suffix(word, true)) || before_particle(word).is_some())
 }
 
-fn drive_path(raw: &str) -> bool {
+pub(crate) fn drive_path(raw: &str) -> bool {
     matches!(raw.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn file_command(text: &str) -> bool {
+    text.trim_start().split_once(char::is_whitespace).is_some_and(|(cmd, _)| {
+        matches!(cmd.rsplit(['/', '\\']).next(), Some("open" | "ls" | "rm" | "cp" | "mv" | "cat" | "find"))
+    })
+}
+
+fn glob_command(prefix: &str) -> bool {
+    let prefix = prefix.trim_start();
+    let prefix = prefix.strip_prefix("│ ").or_else(|| prefix.strip_prefix("> ")).unwrap_or(prefix);
+    let prefix = prefix.strip_suffix(['"', '\'']).unwrap_or(prefix);
+    prefix.ends_with(char::is_whitespace) && file_command(prefix)
+}
+
+fn glob_parent<'a>(path: &'a str, prefix: &str, joins: &[usize], quoted: bool) -> Option<&'a str> {
+    if has_scheme(path) || path.contains("://") { return None; }
+    let (parent, leaf) = if drive_path(path) { path.rsplit_once(['/', '\\']) } else { path.rsplit_once('/') }?;
+    let wildcard = leaf.find(['*', '?'])?;
+    if parent.is_empty() || leaf.contains(char::is_whitespace) || leaf.contains("**") { return None; }
+    if !quoted && parent.rsplit_once(' ').is_some_and(|(prev, _)| {
+        prev.split(' ').any(|w| ascii_extension(without_suffix(w, true)) || before_particle(w).is_some())
+    }) {
+        return None;
+    }
+    let leaf_start = prefix.len() + parent.len() + 1;
+    // A pair of asterisks contributes nothing to the parity.
+    let emphasis = path.starts_with('*') || prefix.matches('*').count() % 2 == 1 && !glob_command(prefix);
+    // A following line of prose must not turn emphasis or punctuation
+    // at the end of this line into a pattern.
+    let first_after = joins.iter().copied().filter(|&at| leaf_start + wildcard < at && at < prefix.len() + path.len()).min();
+    for part in std::iter::once(leaf).chain(first_after.map(|at| &leaf[..at - leaf_start])) {
+        if emphasis && part.rsplit_once('*').is_some_and(|(_, tail)| {
+            !tail.contains(|c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '-' | '_'))
+        }) {
+            return None;
+        }
+        let stem = part.trim_end_matches(['?', '!', '.']);
+        if !part.contains('*') && !stem.contains(['*', '?']) && (part[stem.len()..].contains(['!', '.']) || !glob_command(prefix)) {
+            return None;
+        }
+    }
+    if joins.iter().any(|&at| leaf_start < at && at <= leaf_start + wildcard) {
+        let suffix = &leaf[wildcard..];
+        if !(glob_command(prefix) && suffix.starts_with('*') && !suffix.ends_with('*') && ascii_extension(suffix)) { return None; }
+    }
+    // Keep the separator so the resolver can require an actual directory.
+    Some(&path[..parent.len() + 1])
+}
+
+fn quoted_argument(text: &str, at: usize) -> Option<(Range<usize>, &str)> {
+    let mut quotes = text.match_indices(['"', '\'']);
+    while let Some((open, delimiter)) = quotes.next() {
+        if open >= at { break; }
+        let mut after = quotes.clone();
+        let Some((close, _)) = after.find(|(_, q)| *q == delimiter) else { continue };
+        let tail = text[close + 1..].split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'')).next()?;
+        if at < close || (at < close + 1 + tail.len() && tail.contains(['*', '?']) && !text[open + 1..close].contains(['*', '?'])) {
+            return Some((open + 1..close, tail));
+        }
+        quotes = after;
+    }
+    None
+}
+
+fn quoted_parent(text: &str, arg: &Range<usize>, tail: &str, joins: &[usize]) -> Option<(Range<usize>, Option<String>)> {
+    let raw = &text[arg.clone()];
+    let prefix = &text[..arg.start];
+    if raw.contains(['*', '?']) {
+        let parent = glob_parent(raw, prefix, joins, true)?;
+        return Some((arg.start..arg.start + parent.len(), None));
+    }
+    // The shell can leave the glob unquoted on either side of the final
+    // separator. Removing the closing quote shifts later byte offsets by one.
+    if !tail.contains(['*', '?']) { return None; }
+    let path = format!("{raw}{tail}");
+    let drive = drive_path(&path);
+    let separator = |c| c == '/' || drive && c == '\\';
+    let inside = raw.ends_with(separator);
+    if !inside && !tail.starts_with(separator) { return None; }
+    let offsets: Vec<_> = joins.iter().map(|&j| if j > arg.end { j - 1 } else { j }).collect();
+    let parent = glob_parent(&path, prefix, &offsets, true)?;
+    (parent.len() == raw.len() + usize::from(!inside)).then(|| (arg.clone(), Some(path)))
+}
+
+/// A quoted glob has a single start, even if a shorter spelling after
+/// an interior space happens to exist.
+pub fn quoted_glob_range(text: &str, at: usize, joins: &[usize]) -> Option<Range<usize>> {
+    if !text.contains(['*', '?']) || !text.is_char_boundary(at) { return None; }
+    let (arg, tail) = quoted_argument(text, at)?;
+    quoted_parent(text, &arg, tail, joins)?;
+    Some(arg)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct GlobCandidate {
+    pub range: Range<usize>,
+    /// When the closing quote splits the path, probe the joined spelling.
+    pub probe: Option<String>,
+    pub dir_only: bool,
+}
+
+impl GlobCandidate {
+    pub fn literal(range: Range<usize>) -> Self { Self { range, probe: None, dir_only: false } }
+    fn directory(range: Range<usize>) -> Self { Self { range, probe: None, dir_only: true } }
+}
+
+/// Only spend spare probes on globs.
+pub fn glob_candidates(text: &str, at: usize, joins: &[usize], joined: bool) -> Vec<GlobCandidate> {
+    if !text.contains(['*', '?']) || !text.is_char_boundary(at) { return Vec::new(); }
+    if let Some((arg, tail)) = quoted_argument(text, at) {
+        let Some((dir, probe)) = quoted_parent(text, &arg, tail, joins) else { return Vec::new() };
+        let end = if probe.is_some() { arg.end + 1 + tail.len() } else { arg.end };
+        let mut ranges = vec![GlobCandidate { range: arg.start..end, probe, dir_only: false }];
+        if dir.contains(&at) { ranges.push(GlobCandidate::directory(dir)); }
+        return ranges;
+    }
+
+    // Keep the unquoted search window and path checks in sync with file_candidates.
+    const WORDS: usize = 8;
+    static RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let chars = r"[\w\-.~:/\\?#@!$&*+;=%]";
+        let parens = r"\([\w .-]+\)";
+        let word = format!(r"(?:{chars}+|{parens}(?:\.\w|[/\\]){chars}*)(?:{parens}{chars}*)*");
+        regex::Regex::new(&format!("{word}(?: {word})*")).unwrap()
+    });
+    let Some(run) = RUN.find_iter(text).find(|m| m.range().contains(&at)) else { return Vec::new() };
+    let starts = text[run.start()..at].rmatch_indices(' ').map(|(i, _)| run.start() + i + 1)
+        .chain([run.start()]).take(WORDS);
+    let ends = text[at..run.end()].match_indices(' ').map(|(i, _)| at + i)
+        .chain([run.end()]).take(WORDS);
+    let mut pairs = Vec::new();
+    for start in starts {
+        for end in ends.clone() {
+            let raw = &text[start..end];
+            let path = without_suffix(before_particle(raw).unwrap_or(raw), true);
+            let drive = drive_path(path);
+            if raw.contains("//") || raw.contains('\\') && !drive
+                || !drive && path.contains(':')
+                || raw.split(' ').skip(1).any(|w| w.starts_with('/') || w.starts_with("./") || w.starts_with("../") || w.starts_with("~/") || drive_path(w))
+            {
+                continue;
+            }
+            if at < end && let Some(parent) = glob_parent(raw, &text[..start], joins, false) {
+                pairs.push([start..end, start..start + parent.len()]);
+            }
+        }
+    }
+    let limit = if joined { MAX_JOINED_CANDIDATES } else { MAX_FILE_CANDIDATES };
+    if pairs.len() * 2 > limit {
+        pairs.sort_by_key(|[_, dir]| {
+            let first = text[dir.clone()].split(' ').next().unwrap_or_default();
+            (!first.contains(['/', '\\']), dir.len())
+        });
+    }
+    let mut ranges = Vec::new();
+    for [literal, directory] in pairs {
+        let on_parent = directory.contains(&at);
+        if ranges.len() + 1 + usize::from(on_parent) > limit { continue; }
+        ranges.push(GlobCandidate::literal(literal));
+        if on_parent { ranges.push(GlobCandidate::directory(directory)); }
+    }
+    ranges.sort_unstable_by_key(|c| (std::cmp::Reverse(c.range.len()), c.range.start));
+    ranges.dedup();
+    ranges
 }
 
 /// Include spaces on either side of the pointer, but never span a second
@@ -182,6 +347,15 @@ pub fn file_candidates(text: &str, at: usize, matched: Option<Range<usize>>, dam
     ranges
 }
 
+/// A separator outside a quoted directory belongs to the probe only.
+pub fn resolve_quoted_directory(raw: &str, resolve: impl FnOnce(&str) -> Option<Resolved>) -> Option<Resolved> {
+    let slash = if drive_path(raw) && raw.contains('\\') { '\\' } else { '/' };
+    let mut link = resolve(&format!("{raw}{slash}"))?;
+    link.raw = raw.to_owned();
+    link.spelling_end = raw.len();
+    Some(link)
+}
+
 /// A standalone filename with coordinates (main.gd:42) also looks like a
 /// custom URI scheme. Disambiguate only for inferred files, keeping the
 /// displayed spelling in mod payloads and real OSC 8 schemes untouched.
@@ -269,9 +443,11 @@ fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) 
     let paths = |path: &Path| {
         if guest { crate::wsl::file_link_paths(path) } else { Ok((path.to_path_buf(), path.to_path_buf())) }
     };
+    let dir_only = link.ends_with('/') || (cfg!(windows) && link.ends_with('\\'));
+    let exists = |host: &Path| if dir_only { host.is_dir() } else { host.exists() };
     // Windows ignores a trailing period when checking whether a path exists.
     if let Ok((host, path)) = paths(&full)
-        && !(cfg!(windows) && host.extension().is_some_and(|ext| ext.is_empty())) && host.exists()
+        && !(cfg!(windows) && host.extension().is_some_and(|ext| ext.is_empty())) && exists(&host)
     {
         return Some((host, path, link));
     }
@@ -280,7 +456,7 @@ fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) 
     let bare = without_suffix(full, !remote);
     if bare == full { return None; }
     let (host, path) = paths(Path::new(bare)).ok()?;
-    host.exists().then(|| (host, path, without_suffix(link, !remote)))
+    exists(&host).then(|| (host, path, without_suffix(link, !remote)))
 }
 
 fn expand_file(link: &str, cwd: Option<&Path>, guest: bool) -> Option<PathBuf> {
@@ -1040,6 +1216,97 @@ mod tests {
             assert!(r.contains(&at));
             &text[r]
         }).collect()
+    }
+
+    #[test]
+    fn glob_commands_accept_one_gutter_and_a_quoted_argument() {
+        for prefix in ["open ", "  │ /usr/bin/ls -l \"", "> rm '", "cp ", "mv ", "cat ", "find "] {
+            assert!(glob_command(prefix), "{prefix}");
+        }
+        for prefix in ["open", "open\"", "see ", "│ see ", "> │ open ", "notopen "] {
+            assert!(!glob_command(prefix), "{prefix}");
+        }
+        assert_eq!(glob_parent(r"C:\work\0*.png", "", &[], false), Some(r"C:\work\"));
+        assert_eq!(glob_parent("C:/work/icon.jp?", "open ", &[], false), Some("C:/work/"));
+        assert_eq!(glob_parent("/*.png", "open ", &[], false), None);
+        assert_eq!(glob_parent("./work/0* copy.png", "open ", &[], false), None);
+        assert_eq!(glob_parent("./work/gone.md*입니다.", "*", &[], false), None);
+    }
+
+    #[test]
+    fn a_glob_parent_can_have_spaces_but_not_a_preceding_filename() {
+        for path in ["bundle/task-main.tar.gz .hidden/repositorynext/*.jpg", "My Work/images/app.rs dir/*",
+            "src/main.rs:42 dir/*", "main.rs를 dir/*"] {
+            assert_eq!(glob_parent(path, "", &[], false), None, "{path}");
+        }
+        for parent in ["My Work/images/", "My Work/Sub Dir/", "foo.v2/sub dir/"] {
+            let path = format!("{parent}0*.png");
+            assert_eq!(glob_parent(&path, "", &[], false), Some(parent));
+            assert!(!candidates_at(&path, 0).contains(&parent));
+            assert_eq!(glob_candidates(&path, 0, &[], false), [GlobCandidate::literal(0..path.len()), GlobCandidate::directory(0..parent.len())]);
+        }
+        let text = "see My Work/images/app.rs dir/*";
+        let ranges = file_candidates(text, 4, find(text, 4), false, true);
+        assert!(ranges.len() <= MAX_JOINED_CANDIDATES);
+        assert!(ranges.iter().any(|r| &text[r.clone()] == "My Work/images/app.rs"));
+    }
+
+    #[test]
+    fn quoted_glob_arguments_do_not_offer_inner_paths() {
+        for prefix in ["open \"other\" \"", "here's \"", "open 'first' \""] {
+            let text = format!("{prefix}Release 1.0 Images/0*.png\"");
+            let at = text.find("Images").unwrap();
+            let ranges = glob_candidates(&text, at, &[], false);
+            assert_eq!(ranges, [GlobCandidate::literal(prefix.len()..text.len() - 1), GlobCandidate::directory(prefix.len()..at + "Images/".len())]);
+        }
+        assert!(glob_candidates("한글/0*.png", 1, &[], false).is_empty());
+    }
+
+    #[test]
+    fn directory_quotes_preserve_the_break_before_an_external_wildcard() {
+        for (dir, slash) in [("/tmp/My Work/images", "/"), (r"C:\My Work\images", r"\"), ("C:/My Work/images", "/")] {
+            for inside in [false, true] {
+                let quoted = if inside { format!("{dir}{slash}") } else { dir.to_owned() };
+                let tail = if inside { "0*.png" } else if slash == "/" { "/0*.png" } else { r"\0*.png" };
+                for command in ["open", "see"] {
+                    let prefix = format!("{command} \"");
+                    let text = format!("{prefix}{quoted}\"{tail}");
+                    let range = prefix.len()..prefix.len() + quoted.len();
+                    let at = range.start + 1;
+                    assert_eq!(quoted_glob_range(&text, at, &[]), Some(range.clone()));
+                    let expected = [
+                        GlobCandidate { range: range.start..text.len(), probe: Some(format!("{quoted}{tail}")), dir_only: false },
+                        GlobCandidate::directory(range),
+                    ];
+                    assert_eq!(glob_candidates(&text, at, &[], false), expected);
+                    let wildcard = text.find('*').unwrap();
+                    assert_eq!(glob_candidates(&text, wildcard, &[], false), expected[..1]);
+                    let split = glob_candidates(&text, at, &[wildcard], true);
+                    if command == "open" { assert_eq!(split, expected); }
+                    else { assert!(split.is_empty()); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joined_globs_reserve_the_literal_and_parent_amid_prose() {
+        for glob in ["mockups/0*", "mockups/0*.png"] {
+            let prefix = "some more words before open ";
+            let text = format!("{prefix}{glob} and even more after");
+            for at in prefix.len()..prefix.len() + glob.len() {
+                let ranges = glob_candidates(&text, at, &[prefix.len() + 4], true);
+                assert!(ranges.len() <= MAX_JOINED_CANDIDATES);
+                let names: Vec<_> = ranges.iter().map(|c| &text[c.range.clone()]).collect();
+                let literal = names.iter().position(|&name| name == glob).expect("literal glob");
+                if at < prefix.len() + "mockups/".len() {
+                    let parent = names.iter().position(|&name| name == "mockups/");
+                    assert!(parent.is_some_and(|i| i > literal), "{at}: {names:?}");
+                } else {
+                    assert!(ranges.iter().all(|c| !c.dir_only));
+                }
+            }
+        }
     }
 
     #[test]
