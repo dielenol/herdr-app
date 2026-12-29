@@ -187,14 +187,17 @@ jobs:
           [[ "$GITHUB_REPOSITORY" == dielenol/herdr-app && "$GITHUB_TRIGGERING_ACTOR" == dielenol &&
              "$GITHUB_REF" == refs/heads/codex/korean ]] || exit 1
           python3 - <<'PY'
-          import hashlib, json, os, re, subprocess
+          import hashlib, json, os, re, subprocess, sys, time
           from pathlib import Path
+          from urllib.parse import quote
 
           repo, commit, suffix = (os.environ[k] for k in ("GITHUB_REPOSITORY", "GITHUB_SHA", "TAG_SUFFIX"))
           archive = "herdr-app-ko-windows-x86_64.tar.gz"
           manifest, sums, installer = "ko-win-manifest.json", "SHA256SUMS.txt", "install-windows-ko.ps1"
           files = (archive, sums, installer, manifest)
           latest = "ko-win-latest"
+          previous, staged = "previous-" + manifest, f"next-{commit[:12]}-{manifest}"
+          retry_delay = float(os.environ.get("PUBLISH_RETRY_DELAY", "1.0"))
 
           def require(ok, message):
               if not ok:
@@ -218,6 +221,8 @@ jobs:
               require(data[installer] and data[installer] == local[installer], "Installer mismatch")
 
           validate(local)  # No API mutations before validating the entire local artifact.
+          token = os.environ.get("GH_TOKEN", "")
+          require(re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token), "Invalid GH_TOKEN")
 
           def gh(*args):
               return subprocess.check_output(["gh", *args])
@@ -225,119 +230,288 @@ jobs:
           def api(path, *args):
               return json.loads(gh("api", f"repos/{repo}/{path}", *args) or b"null")
 
-          def release(name):
-              pages = api("releases?per_page=100", "--paginate", "--slurp")
-              matches = [r for page in pages for r in page if r["tag_name"] == name]
-              require(len(matches) <= 1, f"Ambiguous releases for {name}")
-              return matches[0] if matches else None
+          def read_until(read, ready=bool, *, delays=(1, 1, 1)):
+              # A replica may lag or return 404. Never retry a mutation on a lost response.
+              for delay in delays:
+                  try:
+                      result = read()
+                  except subprocess.CalledProcessError:
+                      pass
+                  else:
+                      if ready(result):
+                          return result
+                  time.sleep(delay * retry_delay)
+              return read()
+
+          def release(name, retry):
+              def find():
+                  pages = api("releases?per_page=100", "--paginate", "--slurp")
+                  matches = [r for page in pages for r in page if r["tag_name"] == name]
+                  require(len(matches) <= 1, f"Ambiguous releases for {name}")
+                  return matches[0] if matches else None
+              return read_until(find, delays=(1, 2, 4, 8) if retry else (1, 1, 1))
+
+          def public_release(name):
+              # Only an HTTP 404 means absent. A CLI/network/permission failure must stop creation.
+              result = subprocess.run(["gh", "api", f"repos/{repo}/releases/tags/{name}", "--include"], capture_output=True)
+              headers, _, body = result.stdout.replace(b"\r\n", b"\n").partition(b"\n\n")
+              status = re.match(rb"HTTP/\S+ (\d{3})\b", headers)
+              if status and status[1] == b"404":
+                  return None
+              require(result.returncode == 0 and status and status[1] == b"200", f"Cannot check public release: {name}")
+              r = json.loads(body)
+              require(r["tag_name"] == name and r["draft"] is False, f"Unexpected public release: {name}")
+              return r
 
           def ref(name):
               matches = api(f"git/matching-refs/tags/{name}")
               return next((r["object"]["sha"] for r in matches if r["ref"] == "refs/tags/" + name), None)
 
+          def upload_url(r):
+              require(type(r["id"]) is int and r["id"] > 0, "Invalid release ID")
+              return f"https://uploads.github.com/repos/{repo}/releases/{r['id']}/assets"
+
+          def refresh(r):
+              current = read_until(lambda: api(f"releases/{r['id']}"))
+              require(current["id"] == r["id"] and current["tag_name"] == r["tag_name"], "Release changed")
+              return current
+
           def prepare(name):
-              existing = release(name)
               sha = ref(name)
               if name != latest:
                   require(sha in (None, commit), f"Immutable tag conflict: {name}")
-                  if existing and not sha:
-                      require(existing["draft"] and existing["target_commitish"] == commit, "Unbound release")
+              existing = release(name, retry=sha == commit)
+              if not existing or existing["draft"]:
+                  # The list and the ID endpoint can both lag a completed publish.
+                  if existing:
+                      existing = refresh(existing)
+                  existing = public_release(name) or existing
+              if name == latest and sha and sha != commit:
+                  require(existing and existing["draft"] is False, "Cannot confirm existing latest release")
+              # A prior POST may have succeeded without returning an ID. An existing tag alone
+              # cannot distinguish that hidden draft from a tag with no release.
+              require(not sha or existing, f"Cannot confirm release for existing tag: {name}")
+              if name != latest and existing and not sha:
+                  require(existing["draft"] and existing["target_commitish"] == commit, "Unbound release")
               if not sha:
                   api("git/refs", "--method", "POST", "-f", f"ref=refs/tags/{name}", "-f", f"sha={commit}")
               if not existing:
-                  gh("release", "create", name, "--verify-tag", "--target", commit, "--draft", "--prerelease",
-                     "--title", f"Herdr Korean for Windows x64 ({name})", "--notes", f"Unsigned Windows x64 build. Source: {commit}")
-                  existing = release(name)
-                  require(existing and existing["draft"], "Draft not found")
+                  existing = api("releases", "--method", "POST", "-f", f"tag_name={name}", "-f", f"target_commitish={commit}",
+                                 "-F", "draft=true", "-F", "prerelease=true", "-f", f"name=Herdr Korean for Windows x64 ({name})",
+                                 "-f", f"body=Unsigned Windows x64 build. Source: {commit}")
+                  require(existing["tag_name"] == name and existing["draft"] is True and existing["prerelease"] is True
+                          and (existing["target_commitish"] == commit or ref(name) == commit)
+                          and existing["upload_url"].partition("{")[0] == upload_url(existing), "Invalid draft response")
               return existing
 
-          def assets(r):
-              return {a["name"]: a["id"] for a in api(f"releases/{r['id']}/assets?per_page=100") if a["state"] == "uploaded"}
+          def asset_info(asset_id):
+              item = api(f"releases/assets/{asset_id}")
+              require(item["id"] == asset_id, "Asset ID changed")
+              return item
+
+          def assets(r, ready=bool, *, include_unfinished=(), confirm_names=()):
+              def listed():
+                  items = {}
+                  for item in api(f"releases/{r['id']}/assets?per_page=100"):
+                      name = item["name"]
+                      if name in confirm_names:
+                          actual = asset_info(item["id"])
+                          if actual["name"] != name or actual["state"] != item["state"]:
+                              return None
+                      if item["state"] == "uploaded" or name in include_unfinished:
+                          items[name] = item["id"]
+                  return items
+              current = read_until(listed, lambda a: a is not None and ready(a))
+              require(current is not None, "Stale release asset names")
+              return current
+
+          def upload(r, name):
+              require(r["draft"] is True or (r["tag_name"] == latest and name == staged), "Protected release asset")
+              env = os.environ.copy()
+              del env["GH_TOKEN"]
+              result = subprocess.run([
+                  "curl", "-q", "-sS", "-K", "-", "--fail-with-body", "--connect-timeout", "30", "--max-time", "600",
+                  "-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28",
+                  "-H", "Content-Type: application/octet-stream", "--data-binary", f"@{name}",
+                  f"{upload_url(r)}?name={quote(name, safe='')}",
+              ], input=f'header = "Authorization: Bearer {token}"\n'.encode(), env=env, capture_output=True)
+              if result.returncode:
+                  for output in (result.stdout, result.stderr):
+                      if output:
+                          safe = output.replace(token.encode(), b"[redacted]")
+                          print(f"curl: {safe[:2048].decode('utf-8', 'replace')!r}", file=sys.stderr)
+                  raise RuntimeError(f"Upload failed: {name} (curl {result.returncode})")
+              item = json.loads(result.stdout)
+              require(type(item["id"]) is int and item["id"] > 0 and item["state"] == "uploaded"
+                      and item["name"] == name, f"Invalid upload response: {name}")
+              return item["id"]
 
           def download(asset_id):
-              return gh("api", f"repos/{repo}/releases/assets/{asset_id}", "-H", "Accept: application/octet-stream")
+              return read_until(lambda: gh("api", f"repos/{repo}/releases/assets/{asset_id}", "-H", "Accept: application/octet-stream"))
+
+          def update_release(r, *fields):
+              updated = api(f"releases/{r['id']}", "--method", "PATCH", "-F", "prerelease=true", *fields)
+              require(updated["id"] == r["id"] and updated["tag_name"] == r["tag_name"]
+                      and updated["draft"] is False and updated["prerelease"] is True, "Release not public")
+
+          def is_head():
+              return api("git/ref/heads/codex/korean")["object"]["sha"] == commit
+
+          def require_head():
+              if not is_head():
+                  raise RuntimeError("Stale codex/korean build")
+
+          def use_saved_build(saved):
+              # A rerun can rebuild different gzip bytes. Keep a complete, verified build intact.
+              validate(saved)
+              local.update(saved)
+              Path(manifest).write_bytes(saved[manifest])
 
           def publish_draft(r, names):
               name = r["tag_name"]
-              gh("release", "upload", name, *names, "--clobber")
-              remote = assets(r)
-              require(set(remote) == set(names), "Unexpected draft assets")
+              require(r["upload_url"].partition("{")[0] == upload_url(r), "Invalid draft upload URL")
+              known = {item["name"] for item in r["assets"] if item["name"] in names}
+              current = assets(r, lambda a: known <= a.keys(), include_unfinished=names, confirm_names=names)
+              require(known <= current.keys() <= set(names), "Unexpected draft assets")
+              saved = {}
+              for key, asset_id in current.items():
+                  item = asset_info(asset_id)
+                  require(item["name"] == key, "Draft asset renamed")
+                  if item["state"] == "uploaded":
+                      saved[key] = download(asset_id)
+              if name != latest and len(saved) == len(names):
+                  use_saved_build(saved)
+              uploaded = {key: current[key] for key in saved if saved[key] == local[key]}
+              replace = current.keys() - uploaded.keys()
+              if replace:
+                  require(name != latest or installer not in replace, "Conflicting latest bootstrap")
+                  require(name != latest or manifest not in saved, "Conflicting latest manifest")
+                  fresh = refresh(r)
+                  require(fresh["draft"] is True and fresh["published_at"] is None and public_release(name) is None
+                          and ref(name) == commit, "Cannot confirm private draft")
+                  fresh_ids = {a["name"]: a["id"] for a in fresh["assets"]}
+                  require(fresh_ids == current, "Draft asset set changed")
+              for key in names:
+                  if key in replace:
+                      api(f"releases/assets/{current[key]}", "--method", "DELETE")
+                  if key not in uploaded:
+                      uploaded[key] = upload(r, key)
+              remote = assets(r, lambda a: a == uploaded)
+              require(remote == uploaded, "Unexpected draft assets")
               for key in names:
                   require(download(remote[key]) == local[key], f"Upload mismatch: {key}")
               if name != latest:
                   require(ref(name) == commit, "Immutable tag changed")
-              gh("release", "edit", name, "--draft=false", "--prerelease")
-              published = release(name)
-              require(published and not published["draft"] and published["prerelease"], "Release not public")
-
-          previous, staged = "previous-" + manifest, "next-" + manifest
+              if not suffix:
+                  require_head()
+              update_release(r, "-F", "draft=false")
 
           def check_latest_commit():
-              head = api("git/ref/heads/codex/korean")["object"]["sha"]
-              if head == commit:
-                  return
-              # A failed ref update can leave an older tag pointing at a newer manifest.
-              # Only allow retries of the build already served to users.
-              require(ref(latest) == commit, "Stale codex/korean build")
-              rolling = release(latest)
-              require(rolling and not rolling["draft"], "No published latest release to retry")
-              current = assets(rolling)
-              pointer = current.get(manifest) or current.get(previous)
-              require(pointer and json.loads(download(pointer))["commit"] == commit, "Stale latest manifest")
+              if is_head():
+                  return None
+              # A non-HEAD retry can only finish metadata for the exact manifest already served.
+              rolling = public_release(latest)
+              require(rolling and rolling["prerelease"], "No published latest release to retry")
+              current = assets(rolling, lambda a: manifest in a, confirm_names=(manifest, previous))
+              pointer = current.get(manifest)
+              require(pointer and any(a["name"] == manifest and a["id"] == pointer and a["state"] == "uploaded"
+                                      for a in rolling["assets"]), "Latest manifest ID changed")
+              data = download(pointer)
+              require(json.loads(data)["commit"] == commit, "Stale latest manifest")
+              sha = ref(latest)
+              if sha != commit:
+                  require(sha and previous in current and json.loads(download(current[previous]))["commit"] == sha,
+                          "Latest tag does not match the previous manifest")
+              return rolling, pointer, data, sha
 
-          if not suffix:
-              check_latest_commit()
-          immutable = prepare(tag)
+          resume = None if suffix else check_latest_commit()
+          if resume:
+              immutable = public_release(tag)
+              require(immutable and ref(tag) == commit, "No published build to retry")
+          else:
+              immutable = prepare(tag)
           if immutable["draft"]:
               publish_draft(immutable, files)
           else:
-              # A rerun can rebuild different gzip bytes. The already published, verified build wins.
               require(immutable["prerelease"], "Unexpected release type")
-              remote = assets(immutable)
-              saved = {key: download(remote[key]) for key in files}
-              validate(saved)
-              local[manifest] = saved[manifest]
-              Path(manifest).write_bytes(saved[manifest])
+              remote = assets(immutable, lambda a: all(key in a for key in files))
+              use_saved_build({key: download(remote[key]) for key in files})
 
           if suffix:
               raise SystemExit(0)
 
           def rename(asset_id, name):
-              api(f"releases/assets/{asset_id}", "--method", "PATCH", "-f", f"name={name}")
+              item = api(f"releases/assets/{asset_id}", "--method", "PATCH", "-f", f"name={name}")
+              if item["id"] != asset_id or item["name"] != name or item["state"] != "uploaded":
+                  raise RuntimeError(f"Invalid asset rename response: {name}")
+
+          def restore_manifest(rolling, pending, old):
+              # Either rename may have succeeded before its response was lost.
+              live = assets(rolling, lambda a: manifest in a or previous in a, confirm_names=(manifest, previous, staged))
+              new_item, old_item = asset_info(pending), asset_info(old)
+              if manifest in live or new_item["name"] == manifest or old_item["name"] == manifest:
+                  return
+              if (live.get(previous) == old and live.get(staged) == pending and old_item["name"] == previous
+                      and new_item["name"] == staged and old_item["state"] == new_item["state"] == "uploaded"):
+                  rename(old, manifest)
 
           def rotate_manifest(rolling):
-              current = assets(rolling)
+              current = assets(rolling, lambda a: installer in a and manifest in a,
+                               include_unfinished=(staged,), confirm_names=(manifest, staged, previous))
               require(installer in current, "Missing latest bootstrap")
               require(manifest in current or previous in current, "Missing latest manifest")
               if manifest in current and download(current[manifest]) == local[manifest]:
                   return
-              Path(staged).write_bytes(local[manifest])
+              # A previous attempt may have promoted this very ID. Never delete a completed upload.
+              pending = current.get(staged)
+              if pending:
+                  item = asset_info(pending)
+                  require(item["name"] == staged, "Staged asset was renamed")
+                  if item["state"] != "uploaded":
+                      api(f"releases/assets/{pending}", "--method", "DELETE")
+                      pending = None
+              if not pending:
+                  Path(staged).write_bytes(local[manifest])
+                  pending = upload(rolling, staged)
+              require(download(pending) == local[manifest], f"Upload mismatch: {staged}")
+              remote = assets(rolling, lambda a: pending in (a.get(staged), a.get(manifest)),
+                              confirm_names=(manifest, staged, previous))
+              if remote.get(manifest) == pending:
+                  return
+              require(remote.get(staged) == pending and all(remote.get(k) == current.get(k) for k in (manifest, previous)),
+                      "Latest assets changed during staging")
+              require_head()
+              if manifest in current and previous in current:
+                  api(f"releases/assets/{current[previous]}", "--method", "DELETE")
               try:
-                  gh("release", "upload", latest, staged, "--clobber")
-                  pending = assets(rolling)[staged]
-                  require(download(pending) == local[manifest], f"Upload mismatch: {staged}")
-                  # If cancelled between renames, keep serving previous until promotion succeeds.
                   if manifest in current:
-                      if previous in current:
-                          api(f"releases/assets/{current[previous]}", "--method", "DELETE")
+                      require_head()
                       rename(current[manifest], previous)
+                  require_head()
                   rename(pending, manifest)
               except Exception:
-                  # Either PATCH may have succeeded before its response was lost.
-                  live = assets(rolling)
-                  if manifest not in live and previous in live:
-                      rename(live[previous], manifest)
+                  restore_manifest(rolling, pending, current.get(manifest) or current[previous])
                   raise
 
-          check_latest_commit()  # The branch may have moved while uploading the immutable build.
-          rolling = prepare(latest)
-          if rolling["draft"]:
-              # The public installer URL is permanent. Only versioned releases get new scripts.
-              publish_draft(rolling, (installer, manifest))
+          if resume:
+              rolling, pointer, data, sha = resume
+              require(data == local[manifest], "Live manifest differs from immutable release")
+              confirmed = check_latest_commit()
+              require(confirmed and confirmed[0]["id"] == rolling["id"] and confirmed[1:] == (pointer, data, sha),
+                      "Live manifest changed during retry")
           else:
-              require(rolling["prerelease"], "Unexpected rolling release type")
-              rotate_manifest(rolling)
-          if ref(latest) != commit:
+              require_head()
+              rolling = prepare(latest)
+              if rolling["draft"]:
+                  publish_draft(rolling, (installer, manifest))
+              else:
+                  require(rolling["prerelease"], "Unexpected rolling release type")
+                  rotate_manifest(rolling)
+              require_head()
+              sha = ref(latest)
+          if sha != commit:
               api(f"git/refs/tags/{latest}", "--method", "PATCH", "-f", f"sha={commit}", "-F", "force=true")
-          gh("release", "edit", latest, "--prerelease", "--notes", f"Unsigned Windows x64 build. Current release: {tag}")
+          notes = f"Unsigned Windows x64 build. Current release: {tag}"
+          if not resume or rolling["body"] != notes:
+              update_release(rolling, "-f", f"body={notes}")
           PY

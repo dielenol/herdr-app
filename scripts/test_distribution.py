@@ -23,17 +23,19 @@ KO_ASSET = "herdr-app-ko-windows-x86_64.tar.gz"
 KO_MANIFEST = "ko-win-manifest.json"
 KO_INSTALLER = "install-windows-ko.ps1"
 KO_LATEST = "ko-win-latest"
+KO_TEST_TOKEN = "publish-test-token"
 
-# A file-backed GitHub CLI double. Only the publish step sees it, on a private PATH.
-FAKE_GH = r'''
-import json, os, sys
+# File-backed GitHub API and upload doubles, only on the publish step's private PATH.
+FAKE_GITHUB = r'''
+import json, os, re, sys
 from pathlib import Path
 
 state = Path("../github.json")
 db = json.loads(state.read_text())
 refs, releases = db["refs"], db["releases"]
 args = sys.argv[1:]
-db["calls"].append(args)
+tool = Path(sys.argv[0]).name
+db["calls"].append([tool, *args])
 
 def finish(output=None, status=0, *, changed=None):
     if changed and changed == os.getenv("LOSE_RESPONSE"):
@@ -49,14 +51,56 @@ def find_asset(asset_id):
     return next((r, name, a) for r in releases.values() for name, a in r["assets"].items()
                 if a["id"] == int(asset_id))
 
-if args[0] == "api":
+def find_release(release_id):
+    return releases[str(release_id)]
+
+def published(tag):
+    return next((r for r in releases.values() if r["tag_name"] == tag and not r["draft"]), None)
+
+def response(r):
+    return dict(r, assets=list(r["assets"].values()))
+
+if tool == "curl":
+    assert args[0] == "-q" and "-L" not in args and "--location" not in args
+    assert args[args.index("--connect-timeout") + 1] == "30" and args[args.index("--max-time") + 1] == "600"
+    assert all(TEST_TOKEN not in arg and "Authorization:" not in arg for arg in args)
+    assert "GH_TOKEN" not in os.environ and args[args.index("-K") + 1] == "-"
+    assert sys.stdin.read() == f'header = "Authorization: Bearer {TEST_TOKEN}"\n'
+    assert "--fail-with-body" in args
+    headers = [args[i+1] for i, arg in enumerate(args) if arg == "-H"]
+    assert "Accept: application/vnd.github+json" in headers
+    assert "X-GitHub-Api-Version: 2022-11-28" in headers
+    assert "Content-Type: application/octet-stream" in headers
+    match = re.fullmatch(r"https://uploads\.github\.com/repos/dielenol/herdr-app/releases/(\d+)/assets\?name=([\w.-]+)", args[-1])
+    r, name = find_release(match[1]), match[2]
+    assert args[args.index("--data-binary") + 1] == "@" + name and name not in r["assets"]
+    staged = "next-" + os.environ["GITHUB_SHA"][:12] + "-ko-win-manifest.json"
+    assert r["draft"] or (r["tag_name"] == "ko-win-latest" and name == staged)
+    if os.getenv("FAIL_UPLOAD") == name:
+        print("transfer failed " + TEST_TOKEN, file=sys.stderr)
+        finish({"message": "upload refused " + TEST_TOKEN}, status=22)
+    db["id"] += 1
+    item = dict(id=db["id"], name=name, state="uploaded", data=Path(name).read_text())
+    r["assets"][name] = item
+    if os.getenv("STARTER") == name:
+        item.update(state="starter", data="")
+        finish({"message": "bad gateway"}, status=22)
+    if os.getenv("MOVE_HEAD") == r["tag_name"] and name in ("ko-win-manifest.json", staged):
+        db["head"] = "f" * 40
+    if os.getenv("STALE_ASSETS"):
+        db["stale_asset"] = name
+    if os.getenv("BAD_RESPONSE") == "upload":
+        finish(dict(item, state="starter"))
+    finish(item, changed="stage" if not r["draft"] else None)
+
+if tool == "gh" and args[0] == "api":
     assert args[1].startswith("repos/dielenol/herdr-app/")
     endpoint = args[1].split("/", 3)[3]
     fields = dict(v.split("=", 1) for v in args[2:] if "=" in v)
     method = args[args.index("--method") + 1] if "--method" in args else "GET"
     if endpoint == "git/ref/heads/codex/korean":
         assert method == "GET"
-        finish(dict(object=dict(sha=os.environ["BRANCH_HEAD"])))
+        finish(dict(object=dict(sha=db.get("head", os.environ["BRANCH_HEAD"]))))
     if endpoint.startswith("git/matching-refs/"):
         finish([dict(ref="refs/tags/" + key, object=dict(sha=value)) for key, value in refs.items()])
     if endpoint == "git/refs":
@@ -69,55 +113,104 @@ if args[0] == "api":
         refs["ko-win-latest"] = fields["sha"]
         finish({}, changed="ref")
     if endpoint.startswith("releases?"):
-        assert "--slurp" in args and "--paginate" in args
-        finish([[], list(releases.values())])
+        assert method == "GET" and "--slurp" in args and "--paginate" in args
+        stale = os.getenv("STALE_RELEASES", "")
+        count = int(stale) if stale.isdigit() else int(stale == "once")
+        if releases and (stale == "always" or db.get("stale_reads", 0) < count):
+            db["stale_reads"] = db.get("stale_reads", 0) + 1
+            finish([[], []])
+        listed = [response(r) for r in releases.values()]
+        if stale == "draft":
+            listed = [dict(r, draft=True, published_at=None) for r in listed]
+        finish([[], listed])
+    if endpoint.startswith("releases/tags/"):
+        assert method == "GET" and "--include" in args
+        tag = endpoint.split("/")[-1]
+        r = published(tag)
+        if os.getenv("FAIL_TAG_LOOKUP") == tag:
+            finish("HTTP/2.0 503 Service Unavailable\r\n\r\n{}", status=1)
+        if not r or os.getenv("HIDE_PUBLIC") == tag:
+            finish("HTTP/2.0 404 Not Found\r\n\r\n{}", status=1)
+        finish("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + json.dumps(response(r)))
+    if endpoint == "releases":
+        tag = fields["tag_name"]
+        # GitHub permits duplicate drafts. Only publication enforces a unique tag.
+        assert method == "POST" and tag in refs
+        assert args[args.index("draft=true") - 1] == args[args.index("prerelease=true") - 1] == "-F"
+        assert fields["target_commitish"] == os.environ["GITHUB_SHA"]
+        assert tag in fields["name"] and fields["target_commitish"] in fields["body"]
+        release_id = 1000 + len(releases)
+        url = f"https://uploads.github.com/repos/dielenol/herdr-app/releases/{release_id}/assets"
+        r = releases[str(release_id)] = dict(tag_name=tag, draft=True, prerelease=True, id=release_id, assets={},
+                                             published_at=None, body=fields["body"], target_commitish=fields["target_commitish"],
+                                             upload_url=url + "{?name,label}")
+        if os.getenv("OTHER_TARGET"):
+            r["target_commitish"] = "master"
+            if os.getenv("OTHER_TARGET") == "changed-ref":
+                refs[tag] = "d" * 40
+        if os.getenv("BAD_RESPONSE") == "create":
+            finish(dict(response(r), upload_url="https://other.invalid/assets"))
+        finish(response(r), changed="create")
     if endpoint.startswith("releases/assets/"):
         release, old, item = find_asset(endpoint.split("/")[-1])
         if method == "GET":
-            assert "Accept: application/octet-stream" in args
-            finish(item["data"] + ("!" if os.getenv("CORRUPT") == old else ""))
-        assert release["tag_name"] == "ko-win-latest" and old.endswith("ko-win-manifest.json")
+            if "Accept: application/octet-stream" in args:
+                finish(item["data"] + ("!" if os.getenv("CORRUPT") == old else ""))
+            finish(db.get("stale_metadata", {}).pop(str(item["id"]), item))
         if method == "DELETE":
-            assert old.startswith("previous-")
+            # The API will also delete a public asset. The publisher must protect it.
             del release["assets"][old]
-            finish(changed="delete-previous")
-        assert method == "PATCH" and fields["name"] not in release["assets"]
+            finish(changed="delete-previous" if old.startswith("previous-") else "clobber")
+        assert release["tag_name"] == "ko-win-latest" and old.endswith("ko-win-manifest.json")
+        assert method == "PATCH"
+        if fields["name"] in release["assets"]:
+            finish({"message": "already_exists"}, status=1)
         if os.getenv("FAIL_RENAME") == old:
             finish(status=17)
+        if os.getenv("STALE_ROLLBACK") == old:
+            db["before_rotation"] = [a.copy() for a in release["assets"].values()]
         item["name"] = fields["name"]
         release["assets"][fields["name"]] = release["assets"].pop(old)
-        finish({}, changed="rename-" + old)
+        if os.getenv("BAD_RENAME") == old:
+            finish(dict(item, id=0))
+        finish(item, changed="rename-" + old)
     if endpoint.endswith("/assets?per_page=100"):
-        r = next(r for r in releases.values() if r["id"] == int(endpoint.split("/")[1]))
-        finish(list(r["assets"].values()))
-elif args[0] == "release":
-    command, tag = args[1:3]
-    if command == "create":
-        assert "--draft" in args and "--verify-tag" in args and tag in refs and tag not in releases
-        releases[tag] = dict(tag_name=tag, draft=True, prerelease=True, id=len(releases)+1, assets={},
-                             target_commitish=args[args.index("--target")+1])
-        finish()
-    r = releases[tag]
-    if command == "upload":
-        for name in args[3:]:
-            if name == "--clobber":
-                continue
-            assert r["draft"] or (tag == "ko-win-latest" and name == "next-ko-win-manifest.json")
-            if os.getenv("FAIL_UPLOAD") == name:
-                finish(status=18)
-            db["id"] += 1
-            r["assets"][name] = dict(id=db["id"], name=name, state="uploaded", data=Path(name).read_text())
-        finish(changed="stage" if not r["draft"] else None)
-    if command == "edit":
-        assert "--prerelease" in args
-        if "--draft=false" in args:
-            assert r["draft"]
+        assert method == "GET"
+        r = find_release(endpoint.split("/")[1])
+        items = list(r["assets"].values())
+        if r["tag_name"] == "ko-win-latest" and "before_rotation" in db:
+            items = db["before_rotation"]
+            if os.getenv("STALE_METADATA"):
+                db["stale_metadata"] = {str(a["id"]): a for a in items}
+            db["lag_count"] = db.get("lag_count", 1) - 1
+            if not os.getenv("PERSIST_STALE") and db["lag_count"] <= 0:
+                del db["before_rotation"]
+        stale = db.pop("stale_asset", None)
+        if stale:
+            # A replica has the name but not the new upload's ID yet.
+            items = [dict(a, id=999999) if a["name"] == stale else a for a in items]
+        finish(items)
+    if re.fullmatch(r"releases/\d+", endpoint):
+        r = find_release(endpoint.split("/")[1])
+        if method == "GET":
+            if os.getenv("STALE_RELEASES") == "draft":
+                finish(dict(response(r), draft=True, published_at=None))
+            finish(response(r))
+        assert method == "PATCH" and args[args.index("prerelease=true") - 1] == "-F"
+        if "draft" in fields:
+            assert args[args.index("draft=false") - 1] == "-F"
+            if published(r["tag_name"]):
+                finish({"message": "already_exists"}, status=1)
             r["draft"] = False
-        else:
-            assert tag == "ko-win-latest"
-            r["notes"] = args[args.index("--notes")+1]
-            finish(changed="notes")
-        finish()
+            r["published_at"] = "2026-12-29T00:00:00Z"
+            if os.getenv("BAD_RESPONSE") == "publish":
+                finish(dict(response(r), draft=True))
+            finish(response(r), changed="publish")
+        assert not r["draft"] and r["tag_name"] == "ko-win-latest"
+        r["body"] = fields["body"]
+        if os.getenv("BAD_RESPONSE") == "notes":
+            finish(dict(response(r), prerelease=False))
+        finish(response(r), changed="notes")
 raise AssertionError(args)
 '''
 
@@ -399,7 +492,8 @@ printf 'dev PATH added' >> "$3"''')
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", **variables)
         if name == "Publish Korean prerelease":
             # Never fall back to a real GitHub CLI or credentials.
-            env = dict(variables, PATH=str(self.bin), GH_TOKEN="fake", GH_REPO="dielenol/herdr-app")
+            env = dict(variables, PATH=str(self.bin), GH_TOKEN=variables.get("GH_TOKEN", KO_TEST_TOKEN), GH_REPO="dielenol/herdr-app",
+                       PUBLISH_RETRY_DELAY="0")
         return subprocess.run([shutil.which("bash"), "-eo", "pipefail", "-c", code], cwd=self.bin, env=env,
                               capture_output=True, text=True, check=False)
 
@@ -538,9 +632,10 @@ printf 'dev PATH added' >> "$3"''')
 
     def ko_publish_fixture(self, commit, suffix="", head=None):
         self.stub("python3", f'exec "{sys.executable}" "$@"')
-        gh = self.bin / "gh"
-        gh.write_text(f"#!{sys.executable}\n" + FAKE_GH)
-        gh.chmod(0o755)
+        for name in ("gh", "curl"):
+            tool = self.bin / name
+            tool.write_text(f"#!{sys.executable}\nTEST_TOKEN = {KO_TEST_TOKEN!r}\n" + FAKE_GITHUB)
+            tool.chmod(0o755)
         self.github = self.bin / "github.json"
         if not self.github.exists():
             self.github.write_text(json.dumps(dict(id=0, refs={}, releases={}, calls=[])))
@@ -548,6 +643,7 @@ printf 'dev PATH added' >> "$3"''')
         self.dist.mkdir(exist_ok=True)
         self.publish_env = dict(GITHUB_REPOSITORY="dielenol/herdr-app", GITHUB_SHA=commit, TAG_SUFFIX=suffix, BRANCH_HEAD=head or commit,
                                 GITHUB_TRIGGERING_ACTOR="dielenol", GITHUB_REF="refs/heads/codex/korean")
+        self.staged = f"next-{commit[:12]}-{KO_MANIFEST}"
         tag = "ko-win-" + (suffix or f"v0.1.21-{commit[:12]}")
         data = ("archive-" + commit).encode()
         digest = hashlib.sha256(data).hexdigest()
@@ -563,7 +659,18 @@ printf 'dev PATH added' >> "$3"''')
     def publish_ko(self, success=True, **overrides):
         result = self.run_ko_step("Publish Korean prerelease", **dict(self.publish_env, **overrides))
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
-        return json.loads(self.github.read_text())
+        return self.github_snapshot()
+
+    def github_snapshot(self, path=None):
+        # Project the ID-keyed server state by tag only after checking for accidental duplicate drafts.
+        db = json.loads((path or self.github).read_text())
+        by_tag = {r["tag_name"]: r for r in db["releases"].values()}
+        self.assertEqual(len(by_tag), len(db["releases"]), "Duplicate release tag in server state")
+        return dict(db, releases=by_tag)
+
+    def restore_github(self, db):
+        by_id = {str(r["id"]): r for r in db["releases"].values()}
+        self.github.write_text(json.dumps(dict(db, releases=by_id)))
 
     def assert_ko_installable(self, db, expected, bootstrap=None):
         # Follow the same public URLs as a fresh install, even if the ref or notes still lag.
@@ -588,7 +695,240 @@ printf 'dev PATH added' >> "$3"''')
         self.assert_ko_installable(db, expected, bootstrap)
         self.assertIn(KO_MANIFEST, db["releases"][KO_LATEST]["assets"])
         self.assertEqual(db["refs"][KO_LATEST], db["refs"][expected])
-        self.assertIn(expected, db["releases"][KO_LATEST]["notes"])
+        self.assertIn(expected, db["releases"][KO_LATEST]["body"])
+
+    def test_ko_publish_uses_created_ids_even_if_releases_never_list_the_new_drafts(self):
+        tag = self.ko_publish_fixture("a" * 40)
+        db = self.publish_ko(STALE_RELEASES="always", STALE_ASSETS="1")
+        self.assertGreater(db["stale_reads"], 0)
+        self.assertEqual(set(db["releases"]), {tag, KO_LATEST})
+        self.assertTrue(all(r["prerelease"] for r in db["releases"].values()))
+        self.assert_ko_rolling(db, tag)
+
+    def test_ko_upload_passes_token_only_on_curl_stdin(self):
+        self.ko_publish_fixture("a" * 40)
+        db = self.publish_ko()
+        uploads = [args for args in db["calls"] if args[0] == "curl"]
+        self.assertEqual(len(uploads), 6)
+        for args in uploads:
+            # The curl double also checks the exact header it receives on stdin.
+            self.assertEqual(args[args.index("-K") + 1], "-")
+            self.assertNotIn(KO_TEST_TOKEN, " ".join(args))
+            self.assertNotIn("Authorization:", " ".join(args))
+
+    def test_ko_invalid_tokens_stop_before_api_calls_and_curl_errors_are_redacted(self):
+        self.ko_publish_fixture("a" * 40)
+        for token in ("", " ", 'bad"token', "bad\\token", "bad token", "bad\ttoken", "bad\ntoken", "bad\x7ftoken"):
+            result = self.run_ko_step("Publish Korean prerelease", **self.publish_env, GH_TOKEN=token)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Invalid GH_TOKEN", result.stderr)
+            self.assertNotIn("bad", result.stdout + result.stderr)
+        self.assertEqual(self.github_snapshot()["calls"], [])
+        result = self.run_ko_step("Publish Korean prerelease", **self.publish_env, FAIL_UPLOAD=KO_ASSET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("transfer failed", result.stderr)
+        self.assertIn("upload refused", result.stderr)
+        self.assertNotIn(KO_TEST_TOKEN, result.stdout + result.stderr)
+
+    def test_ko_public_lookup_errors_stop_creation_and_existing_refs_decide_the_target(self):
+        tag = self.ko_publish_fixture("a" * 40, "lookup")
+        failed = self.publish_ko(False, FAIL_TAG_LOOKUP=tag)
+        self.assertEqual(failed["refs"], {})
+        self.assertEqual(failed["releases"], {})
+        published = self.publish_ko(OTHER_TARGET="default-branch")
+        self.assertFalse(published["releases"][tag]["draft"])
+        self.assertEqual(published["refs"][tag], "a" * 40)
+        other = self.ko_publish_fixture("b" * 40, "changed")
+        rejected = self.publish_ko(False, OTHER_TARGET="changed-ref")
+        self.assertEqual(rejected["releases"][other]["assets"], {})
+
+    def test_ko_stale_list_cannot_duplicate_or_replace_an_existing_latest(self):
+        first = self.ko_publish_fixture("a" * 40)
+        before = self.publish_ko()
+        latest = before["releases"][KO_LATEST]
+        second = self.ko_publish_fixture("b" * 40)
+        hidden = self.publish_ko(False, STALE_RELEASES="always", HIDE_PUBLIC=KO_LATEST)
+        self.assertEqual(hidden["releases"][KO_LATEST], latest)
+        self.assert_ko_rolling(hidden, first)
+        after = self.publish_ko(STALE_RELEASES="always")
+        self.assertEqual(after["releases"][KO_LATEST]["id"], latest["id"])
+        self.assert_ko_rolling(after, second, latest["assets"][KO_INSTALLER])
+
+    def test_ko_lost_create_and_publish_with_delayed_list_and_id(self):
+        first = self.ko_publish_fixture("a" * 40)
+        created = self.publish_ko(False, LOSE_RESPONSE="create")
+        self.assertTrue(created["releases"][first]["draft"])
+        hidden = self.publish_ko(False, STALE_RELEASES="always")
+        self.assertEqual(hidden["releases"], created["releases"])
+        self.restore_github(created)
+        published = self.publish_ko(False, STALE_RELEASES="4", LOSE_RESPONSE="publish")
+        self.assertEqual(published["stale_reads"], 4)
+        self.assertFalse(published["releases"][first]["draft"])
+        self.assertEqual(published["releases"][first]["id"], created["releases"][first]["id"])
+        # Both release reads still say draft. A public archive or bootstrap DELETE would really succeed.
+        uncertain = self.publish_ko(False, STALE_RELEASES="draft", HIDE_PUBLIC=first, CORRUPT=KO_ASSET)
+        self.assertEqual(uncertain["releases"], published["releases"])
+        initial = self.publish_ko(STALE_RELEASES="draft", LOSE_RESPONSE="clobber")
+        self.assertEqual(initial["releases"][first], published["releases"][first])
+        bootstrap = initial["releases"][KO_LATEST]["assets"][KO_INSTALLER]
+        second = self.ko_publish_fixture("b" * 40)
+        advanced = self.publish_ko(STALE_RELEASES="draft", LOSE_RESPONSE="clobber")
+        self.assert_ko_rolling(advanced, second, bootstrap)
+        self.assertFalse(any("DELETE" in call for call in advanced["calls"]))
+
+    def test_ko_starter_cleanup_in_drafts_and_staging_survives_lost_delete(self):
+        first = self.ko_publish_fixture("a" * 40)
+        failed = self.publish_ko(False, STARTER=KO_ASSET)
+        self.assertEqual(failed["releases"][first]["assets"][KO_ASSET]["state"], "starter")
+        deleted = self.publish_ko(False, LOSE_RESPONSE="clobber")
+        self.assertNotIn(KO_ASSET, deleted["releases"][first]["assets"])
+        bootstrap = self.publish_ko()["releases"][KO_LATEST]["assets"][KO_INSTALLER]
+        second = self.ko_publish_fixture("b" * 40)
+        interrupted = self.publish_ko(False, STARTER=self.staged)
+        starter = interrupted["releases"][KO_LATEST]["assets"][self.staged]
+        self.assertEqual(starter["state"], "starter")
+        self.assert_ko_rolling(interrupted, first, bootstrap)
+        completed = self.publish_ko()
+        self.assert_ko_rolling(completed, second, bootstrap)
+        self.assertNotEqual(completed["releases"][KO_LATEST]["assets"][KO_MANIFEST]["id"], starter["id"])
+
+    def test_ko_retry_resumes_a_hidden_draft_and_does_not_clobber_a_published_release(self):
+        tag = self.ko_publish_fixture("a" * 40)
+        failed = self.publish_ko(False, FAIL_UPLOAD="SHA256SUMS.txt")
+        draft = failed["releases"][tag]
+        published = self.publish_ko(STALE_RELEASES="once", STALE_ASSETS="1")
+        self.assertEqual(published["stale_reads"], 1)
+        self.assert_ko_rolling(published, tag)
+        self.assertEqual(published["releases"][tag]["id"], draft["id"])
+        self.assertEqual(published["releases"][tag]["assets"][KO_ASSET], draft["assets"][KO_ASSET])
+        retried = self.publish_ko(STALE_RELEASES="draft")
+        self.assertEqual(retried["releases"], published["releases"])
+        second = self.ko_publish_fixture("b" * 40)
+        bootstrap = published["releases"][KO_LATEST]["assets"][KO_INSTALLER]
+        self.assert_ko_rolling(self.publish_ko(STALE_ASSETS="1"), second, bootstrap)
+
+    def test_ko_publish_rejects_invalid_write_responses_and_can_resume(self):
+        tag = self.ko_publish_fixture("a" * 40)
+        created = self.publish_ko(False, BAD_RESPONSE="create")
+        self.assertEqual(created["releases"][tag]["assets"], {})
+        uploaded = self.publish_ko(False, BAD_RESPONSE="upload")
+        self.assertTrue(uploaded["releases"][tag]["draft"])
+        self.assertEqual(set(uploaded["releases"][tag]["assets"]), {KO_ASSET})
+        published = self.publish_ko(False, BAD_RESPONSE="publish")
+        self.assertFalse(published["releases"][tag]["draft"])
+        self.assertNotIn(KO_LATEST, published["refs"])
+        notes = self.publish_ko(False, BAD_RESPONSE="notes")
+        self.assert_ko_rolling(notes, tag)
+        self.assert_ko_rolling(self.publish_ko(), tag)
+
+    def test_ko_retry_never_deletes_a_promoted_manifest_still_listed_as_next(self):
+        self.ko_publish_fixture("a" * 40)
+        bootstrap = self.publish_ko()["releases"][KO_LATEST]["assets"][KO_INSTALLER]
+        tag = self.ko_publish_fixture("b" * 40)
+        db = self.publish_ko(False, LOSE_RESPONSE="rename-" + self.staged)
+        self.assert_ko_installable(db, tag, bootstrap)
+        # The asset list still shows the names from before both renames, but the IDs are now live.
+        old_names = {"previous-" + KO_MANIFEST: KO_MANIFEST, KO_MANIFEST: self.staged}
+        db["before_rotation"] = [dict(a, name=old_names.get(name, name))
+                                 for name, a in db["releases"][KO_LATEST]["assets"].items()]
+        self.restore_github(db)
+        blocked = self.run_ko_step("Publish Korean prerelease", **self.publish_env, PERSIST_STALE="1")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Stale release asset names", blocked.stderr)
+        self.assertEqual(self.github_snapshot()["releases"], db["releases"])
+        self.restore_github(db)
+        both_stale = self.publish_ko(False, STALE_METADATA="1", LOSE_RESPONSE="clobber")
+        self.assertEqual(both_stale["releases"], db["releases"])
+        self.assertFalse(any("DELETE" in call for call in both_stale["calls"][len(db["calls"]):]))
+        self.restore_github(db)
+        retried = self.publish_ko()
+        self.assert_ko_rolling(retried, tag, bootstrap)
+        self.assertEqual(retried["releases"][KO_LATEST]["assets"], db["releases"][KO_LATEST]["assets"])
+
+    def test_ko_rollback_confirms_live_ids_when_either_rename_response_is_stale(self):
+        first = self.ko_publish_fixture("a" * 40)
+        initial = self.publish_ko()
+        second = self.ko_publish_fixture("b" * 40)
+        invalid = self.publish_ko(False, BAD_RENAME=KO_MANIFEST)
+        self.assert_ko_rolling(invalid, first)
+        pending = invalid["releases"][KO_LATEST]["assets"][self.staged]
+        failed = self.publish_ko(False, FAIL_RENAME=self.staged, STALE_ROLLBACK=KO_MANIFEST)
+        self.assert_ko_rolling(failed, first)
+        self.assertEqual(failed["releases"][KO_LATEST]["assets"][self.staged], pending)
+        promoted = self.publish_ko(False, LOSE_RESPONSE="rename-" + self.staged, STALE_ROLLBACK=self.staged)
+        self.assert_ko_installable(promoted, second)
+        self.assertEqual(promoted["releases"][KO_LATEST]["assets"][KO_MANIFEST]["id"], pending["id"])
+        cancelled = self.github_snapshot(self.github.with_name("cancelled.json"))
+        recovery = promoted["calls"][len(cancelled["calls"]):]
+        self.assertFalse(any("--method" in call for call in recovery))
+        # Even without a listed next/previous name, the old manifest's ID must be checked.
+        promoted["before_rotation"] = list(initial["releases"][KO_LATEST]["assets"].values())
+        self.restore_github(promoted)
+        retried = self.publish_ko()
+        self.assert_ko_rolling(retried, second)
+        self.assertEqual(retried["releases"][KO_LATEST]["assets"], promoted["releases"][KO_LATEST]["assets"])
+
+    def test_ko_non_head_retry_cannot_rotate_after_two_stale_lists_and_only_finishes_live_metadata(self):
+        self.ko_publish_fixture("a" * 40)
+        initial = self.publish_ko()
+        second = self.ko_publish_fixture("b" * 40)
+        live = self.publish_ko(False, LOSE_RESPONSE="rename-" + self.staged)
+        self.assert_ko_installable(live, second)
+        live["before_rotation"] = list(initial["releases"][KO_LATEST]["assets"].values())
+        live["lag_count"] = 2
+        self.restore_github(live)
+        self.ko_publish_fixture("a" * 40, head="b" * 40)
+        rejected = self.publish_ko(False)
+        self.assertEqual(rejected["lag_count"], 0)
+        self.assertEqual(rejected["refs"], live["refs"])
+        self.assertEqual(rejected["releases"], live["releases"])
+        self.assertFalse(any(call[0] == "curl" or "--method" in call for call in rejected["calls"][len(live["calls"]):]))
+        self.ko_publish_fixture("b" * 40, head="c" * 40)
+        changed_id = self.github_snapshot()
+        changed_id["before_rotation"] = list(initial["releases"][KO_LATEST]["assets"].values())
+        self.restore_github(changed_id)
+        blocked = self.run_ko_step("Publish Korean prerelease", **self.publish_env, STALE_METADATA="1")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Latest manifest ID changed", blocked.stderr)
+        self.restore_github(rejected)
+        changed = self.github_snapshot()
+        changed["releases"][KO_LATEST]["assets"][KO_MANIFEST]["data"] += " "
+        self.restore_github(changed)
+        mismatch = self.publish_ko(False)
+        self.assertEqual(mismatch["refs"], live["refs"])
+        self.assertEqual(mismatch["releases"], changed["releases"])
+        self.restore_github(rejected)
+        completed = self.publish_ko()
+        self.assert_ko_rolling(completed, second)
+        writes = [call for call in completed["calls"][len(rejected["calls"]):] if call[0] == "curl" or "--method" in call]
+        self.assertEqual([call[2] for call in writes], [
+            f"repos/dielenol/herdr-app/git/refs/tags/{KO_LATEST}",
+            f"repos/dielenol/herdr-app/releases/{live['releases'][KO_LATEST]['id']}",
+        ])
+        self.assertEqual(completed["releases"][KO_LATEST]["assets"], live["releases"][KO_LATEST]["assets"])
+
+    def test_ko_head_moves_during_upload_and_conflicting_bootstrap_is_preserved(self):
+        first = self.ko_publish_fixture("a" * 40)
+        fixed = self.publish_ko(False, MOVE_HEAD=first)
+        self.assertTrue(fixed["releases"][first]["draft"])
+        self.assertNotIn(KO_LATEST, fixed["refs"])
+        del fixed["head"]
+        self.restore_github(fixed)
+        rolling = self.publish_ko(False, MOVE_HEAD=KO_LATEST)
+        self.assertTrue(rolling["releases"][KO_LATEST]["draft"])
+        del rolling["head"]
+        self.restore_github(rolling)
+        conflicting = self.github_snapshot()
+        conflicting["releases"][KO_LATEST]["assets"][KO_INSTALLER]["data"] = "another installer"
+        self.restore_github(conflicting)
+        blocked = self.publish_ko(False)
+        self.assertEqual(blocked["releases"], conflicting["releases"])
+        self.restore_github(rolling)
+        bootstrap = self.publish_ko()["releases"][KO_LATEST]["assets"][KO_INSTALLER]
+        self.ko_publish_fixture("b" * 40)
+        staged = self.publish_ko(False, MOVE_HEAD=KO_LATEST)
+        self.assertIn(self.staged, staged["releases"][KO_LATEST]["assets"])
+        self.assert_ko_rolling(staged, first, bootstrap)
 
     def test_ko_publish_new_release_then_roll_forward_and_reuse_a_published_commit(self):
         first = self.ko_publish_fixture("a" * 40)
@@ -614,10 +954,10 @@ printf 'dev PATH added' >> "$3"''')
         db = self.publish_ko(False, CORRUPT=KO_ASSET)
         self.assertTrue(db["releases"][second]["draft"])
         self.assert_ko_rolling(db, first)
-        db = self.publish_ko(False, FAIL_UPLOAD="next-" + KO_MANIFEST)
+        db = self.publish_ko(False, FAIL_UPLOAD=self.staged)
         self.assertFalse(db["releases"][second]["draft"])
         self.assert_ko_rolling(db, first)
-        for name in (KO_MANIFEST, "next-" + KO_MANIFEST):
+        for name in (KO_MANIFEST, self.staged):
             db = self.publish_ko(False, FAIL_RENAME=name)
             self.assert_ko_rolling(db, first)
         self.assert_ko_rolling(self.publish_ko(), second)
@@ -629,22 +969,22 @@ printf 'dev PATH added' >> "$3"''')
         self.publish_ko()
         third = self.ko_publish_fixture("c" * 40)
         # Start each attempt with B public, A as the fallback, and C already immutable.
-        self.publish_ko(False, FAIL_UPLOAD="next-" + KO_MANIFEST)
+        self.publish_ko(False, FAIL_UPLOAD=self.staged)
         before = self.github.read_bytes()
         cancelled = self.github.with_name("cancelled.json")
         for step, served in (("stage", second), ("delete-previous", second), ("rename-" + KO_MANIFEST, second),
-                             ("rename-next-" + KO_MANIFEST, third), ("ref", third), ("notes", third)):
+                             ("rename-" + self.staged, third), ("ref", third), ("notes", third)):
             with self.subTest(step=step):
                 self.github.write_bytes(before)
                 failed = self.publish_ko(False, LOSE_RESPONSE=step)
-                stopped = json.loads(cancelled.read_text())
+                stopped = self.github_snapshot(cancelled)
                 cancelled.unlink()
                 self.assert_ko_installable(stopped, served, bootstrap)
                 self.assert_ko_installable(failed, served, bootstrap)
                 self.assertIn(KO_MANIFEST, failed["releases"][KO_LATEST]["assets"])
                 self.assert_ko_rolling(self.publish_ko(), third, bootstrap)
                 if stopped["releases"] != failed["releases"]:
-                    self.github.write_text(json.dumps(stopped))
+                    self.restore_github(stopped)
                     self.assert_ko_rolling(self.publish_ko(), third, bootstrap)
 
     def test_ko_cannot_replay_an_old_build_over_latest(self):
@@ -666,7 +1006,7 @@ printf 'dev PATH added' >> "$3"''')
         self.ko_publish_fixture("a" * 40)
         self.publish_ko()
         third = self.ko_publish_fixture("c" * 40)
-        interrupted = self.publish_ko(False, LOSE_RESPONSE="rename-next-" + KO_MANIFEST)
+        interrupted = self.publish_ko(False, LOSE_RESPONSE="rename-" + self.staged)
         self.assertEqual(interrupted["refs"][KO_LATEST], "a" * 40)
         self.assert_ko_installable(interrupted, third)
         self.ko_publish_fixture("a" * 40, head="c" * 40)
