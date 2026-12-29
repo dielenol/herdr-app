@@ -47,6 +47,7 @@ const element: any = new Proxy({}, {
 type Rendered = {
   items: (Rendered | string)[];
   id?: string;
+  background?: string;
   click?: (event: unknown, cx: unknown) => void;
 };
 
@@ -54,7 +55,7 @@ function recordElement() {
   const node: Rendered = { items: [] };
   const proxy: any = new Proxy(node, {
     get(target, method) {
-      if (method in target || method === "id" || method === "click") {
+      if (method in target || method === "id" || method === "click" || method === "background") {
         if (method === "id" && !target.id) return (id: string) => { target.id = id; return proxy; };
         return Reflect.get(target, method);
       }
@@ -64,6 +65,7 @@ function recordElement() {
       };
       if (method === "children") return (items: Rendered[]) => { node.items.push(...items); return proxy; };
       if (method === "when") return (yes: boolean, build: (el: Rendered) => void) => { if (yes) build(proxy); return proxy; };
+      if (method === "bg") return (color: string) => { node.background = color; return proxy; };
       if (method === "on_click") return (action: Rendered["click"]) => { node.click = action; return proxy; };
       return () => proxy;
     },
@@ -96,6 +98,7 @@ const commands: string[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 let activeOptions: Record<string, boolean | string> = {};
 let appliedScrollback = 10000;
+let appliedLanguage: string | undefined;
 const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
 const values: Record<string, any> = {
@@ -114,7 +117,7 @@ const values: Record<string, any> = {
     return wslList;
   },
   layout: () => shown.name ? otherLayouts[shown.name] ?? shown : null,
-  settings: () => ({ terminal_scrollback_lines: appliedScrollback }),
+  settings: () => ({ terminal_scrollback_lines: appliedScrollback, language: appliedLanguage }),
   themes: () => [],
   layouts: () => ["example", ...Object.keys(otherLayouts)],
   run: (cmd: string, args: { name: string }) => {
@@ -191,6 +194,49 @@ test("a change writes settings.json, keeping what else it holds", async () => {
   expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, wsl: "Ubuntu" });
   expect(view.person).toEqual({ font_size: 15, wsl: "Ubuntu" });
   expect(toasts).toEqual([]);
+});
+
+test("the picker inherits Korean and keeps an explicit English choice after reload", async () => {
+  record = true;
+  appliedLanguage = "ko";
+  try {
+    resetDisk('{"zoom": 1.25}');
+    const view = new Settings();
+    await view.load();
+    const picker = () => view.languagePicker({ raised: "selected" });
+    const tree = picker();
+    expect(control(tree, "st-lang-ko")?.background).toBe("selected");
+    expect(control(tree, "st-lang-en")?.background).toBeUndefined();
+    await settled((cx) => control(tree, "st-lang-en")!.click!({}, cx));
+    expect(JSON.parse(disk.raw!)).toEqual({ zoom: 1.25, language: "en" });
+    expect(control(picker(), "st-lang-en")?.background).toBe("selected");
+
+    appliedLanguage = "en";
+    await view.load();
+    await settled((cx) => control(picker(), "st-lang-en")!.click!({}, cx));
+    expect(JSON.parse(disk.raw!).language).toBe("en");
+  } finally {
+    appliedLanguage = undefined;
+    record = false;
+  }
+});
+
+test("English stays implicit when it is the inherited language or the host omits it", async () => {
+  record = true;
+  try {
+    for (appliedLanguage of ["en", undefined]) {
+      resetDisk("{}");
+      const view = new Settings();
+      await view.load();
+      const tree = view.languagePicker({ raised: "selected" });
+      expect(control(tree, "st-lang-en")?.background).toBe("selected");
+      await settled((cx) => control(tree, "st-lang-en")!.click!({}, cx));
+      expect(JSON.parse(disk.raw!)).toEqual({});
+    }
+  } finally {
+    appliedLanguage = undefined;
+    record = false;
+  }
 });
 
 function scrollbackTest(name: string, fixture: {

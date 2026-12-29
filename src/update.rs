@@ -106,7 +106,12 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
 }
 
 fn checks_app() -> Option<PathBuf> {
-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
+    root().filter(|_| app_updates_allowed(option_env!("HERDR_APP_RELEASE").is_some(), std::env::var_os("HERDR_RELEASES_URL").is_some()))
+}
+
+fn app_updates_allowed(release: bool, override_url: bool) -> bool {
+    // A Korean build must never swap itself for an upstream binary, even with an inherited test URL.
+    !crate::settings::korean_build() && (release || override_url)
 }
 
 /// A release build checks the core; a source build only when pointed at a test release server.
@@ -926,6 +931,15 @@ mod tests {
             .args(["-c", "printf '#!/bin/sh\\necho herdr-app %s\\n' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
             .arg(exe)
             .arg(version)).unwrap();
+    }
+
+    #[test]
+    fn korean_build_blocks_app_updates_even_with_a_release_override() {
+        let korean = option_env!("HERDR_APP_KOREAN_BUILD") == Some("1");
+        assert!(!app_updates_allowed(false, false));
+        assert_eq!(app_updates_allowed(false, true), !korean);
+        assert_eq!(app_updates_allowed(true, false), !korean);
+        assert_eq!(app_updates_allowed(true, true), !korean);
     }
 
     #[test]

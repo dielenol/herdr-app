@@ -471,7 +471,10 @@ export default class Settings extends View {
   }
 
   languagePicker(t, cx) {
-    const wanted = typeof this.person.language === "string" ? this.person.language.toLowerCase() : "en";
+    // The host's resolved language reveals the build default only without an override.
+    const inherited = this.person.language == null ? settings().language ?? "en" : null;
+    const language = this.person.language ?? inherited;
+    const wanted = typeof language === "string" ? language.toLowerCase() : "en";
     const now = LANGUAGES.find(([value]) => value.toLowerCase() === wanted)?.[0] ?? "en";
     return h_flex()
       .flex_wrap()
@@ -494,7 +497,7 @@ export default class Settings extends View {
             .when(now !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
             .on_click((_e, cx) =>
               this.change((p) => {
-                if (value === "en") delete p.language;
+                if (value === "en" && inherited === "en") delete p.language;
                 else p.language = value;
               }, cx),
             )

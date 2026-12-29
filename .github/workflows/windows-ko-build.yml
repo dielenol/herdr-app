@@ -1,0 +1,343 @@
+name: Korean Herdr for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub prerelease on the Korean fork
+        type: boolean
+        default: false
+      run_tests:
+        description: Run Windows app and installer tests
+        type: boolean
+        default: true
+      tag_suffix:
+        description: Suffix after ko-win- (empty publishes a versioned release and updates latest)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ko-build
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+  TAG_SUFFIX: ${{ inputs.tag_suffix }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Validate release tag
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          RUN_TESTS: ${{ inputs.run_tests }}
+        run: |
+          if [[ "$PUBLISH_RELEASE" == true && "$RUN_TESTS" != true ]]; then
+            echo "Publishing requires run_tests=true" >&2
+            exit 1
+          fi
+          if [[ -n "$TAG_SUFFIX" ]]; then
+            [[ "$TAG_SUFFIX" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$ && "$(printf %s "$TAG_SUFFIX" | tr '[:upper:]' '[:lower:]')" != latest ]] &&
+              git check-ref-format "refs/tags/ko-win-$TAG_SUFFIX" ||
+              { echo "Invalid or reserved ko-win tag suffix" >&2; exit 1; }
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Verify Korean sources
+        run: |
+          test -s defaults/i18n/ko.json && test -s scripts/install-windows-ko.ps1 ||
+            { echo "Select the codex/korean branch with the Korean sources" >&2; exit 1; }
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Test installer on Windows PowerShell 5.1
+        if: inputs.run_tests
+        shell: powershell
+        run: ./scripts/test-install-windows-ko.ps1
+      - name: Test installer on PowerShell 7
+        if: inputs.run_tests
+        shell: pwsh
+        run: ./scripts/test-install-windows-ko.ps1
+      - name: Test Windows app
+        if: inputs.run_tests
+        run: |
+          # As in ci.yml, compile shot_pixels but don't run it without a desktop.
+          config=(--config 'profile.dev.package."*".opt-level=0' --config 'profile.dev.package.herdr-shell.opt-level=0')
+          cargo test --locked -p herdr-app "${config[@]}" --no-run
+          only=(--bins)
+          for t in tests/*.rs; do
+            name=$(basename "$t" .rs)
+            [ "$name" = shot_pixels ] || only+=(--test "$name")
+          done
+          cargo test --locked -p herdr-app "${config[@]}" "${only[@]}"
+          env -u HERDR_APP_RELEASE -u HERDR_RELEASES_URL HERDR_APP_KOREAN_BUILD=1 \
+            cargo test --locked -p herdr-app "${config[@]}" --bin herdr-app korean_build
+      - name: Build without upstream app updates
+        run: |
+          env -u HERDR_APP_RELEASE -u HERDR_RELEASES_URL HERDR_APP_KOREAN_BUILD=1 cargo build --release --locked
+      - name: Smoke test the Windows executable
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          actual=$(./target/release/herdr-app.exe --version | tr -d '\r')
+          [[ -n "$version" && "$actual" = "herdr-app $version" ]] ||
+            { echo "Wrong app version: $actual" >&2; exit 1; }
+      - name: Package and verify Windows app
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, tarfile
+          from pathlib import Path
+
+          dist = Path("dist")
+          dist.mkdir(exist_ok=True)
+          shutil.copyfile("scripts/install-windows-ko.ps1", dist / "install-windows-ko.ps1")
+          archive = dist / "herdr-app-ko-windows-x86_64.tar.gz"
+          files = {
+              "herdr-app.exe": Path("target/release/herdr-app.exe"),
+              "herdr-app.svg": Path("assets/icons/herdr-ui-icon-clean.svg"),
+              "LICENSE": Path("LICENSE"),
+              "THIRD-PARTY-NOTICES": Path("THIRD-PARTY-NOTICES"),
+          }
+          with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as output:
+              for name, source in files.items():
+                  if not source.is_file() or source.is_symlink() or not source.stat().st_size:
+                      raise SystemExit(f"Missing or empty file: {source}")
+                  output.add(source, arcname=f"herdr-app/{name}", recursive=False)
+          with tarfile.open(archive) as package:
+              for name in ("LICENSE", "THIRD-PARTY-NOTICES"):
+                  if package.extractfile(f"herdr-app/{name}").read() != files[name].read_bytes():
+                      raise SystemExit(f"Incorrect contents: {name}")
+
+          version = re.search(r'^version = "([^"]+)"', Path("Cargo.toml").read_text(encoding="utf-8"), re.M)[1]
+          minimum = Path("distribution/core-version").read_text().strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum):
+              raise SystemExit("Invalid distribution/core-version")
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          commit = os.environ["GITHUB_SHA"]
+          suffix = os.environ["TAG_SUFFIX"] or f"v{version}-{commit[:12]}"
+          tag = f"ko-win-{suffix}"
+          base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
+          manifest = {
+              "version": version, "commit": commit, "core_min": minimum, "release_tag": tag,
+              "target": "windows-x86_64", "asset": archive.name, "sha256": digest,
+              "url": f"{base}/{archive.name}",
+          }
+          (dist / "ko-win-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          (dist / "SHA256SUMS.txt").write_bytes(f"{digest}  {archive.name}\n".encode("ascii"))
+          PY
+      - name: Install packaged app on Windows PowerShell 5.1
+        if: inputs.run_tests
+        shell: powershell
+        run: ./scripts/test-install-windows-ko.ps1 -Packaged
+      - name: Install packaged app on PowerShell 7
+        if: inputs.run_tests
+        shell: pwsh
+        run: ./scripts/test-install-windows-ko.ps1 -Packaged
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: herdr-app-ko-windows-x86_64
+          path: |
+            dist/herdr-app-ko-windows-x86_64.tar.gz
+            dist/ko-win-manifest.json
+            dist/SHA256SUMS.txt
+            dist/install-windows-ko.ps1
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: >-
+      inputs.publish_release && inputs.run_tests && github.repository == 'dielenol/herdr-app' &&
+      github.triggering_actor == 'dielenol' && github.ref == 'refs/heads/codex/korean'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: herdr-app-ko-windows-x86_64
+          path: dist
+      - name: Publish Korean prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          [[ "$GITHUB_REPOSITORY" == dielenol/herdr-app && "$GITHUB_TRIGGERING_ACTOR" == dielenol &&
+             "$GITHUB_REF" == refs/heads/codex/korean ]] || exit 1
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          repo, commit, suffix = (os.environ[k] for k in ("GITHUB_REPOSITORY", "GITHUB_SHA", "TAG_SUFFIX"))
+          archive = "herdr-app-ko-windows-x86_64.tar.gz"
+          manifest, sums, installer = "ko-win-manifest.json", "SHA256SUMS.txt", "install-windows-ko.ps1"
+          files = (archive, sums, installer, manifest)
+          latest = "ko-win-latest"
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          local = {name: Path(name).read_bytes() for name in files}
+          version = json.loads(local[manifest])["version"]
+          tag = "ko-win-" + (suffix or f"v{version}-{commit[:12]}")
+          require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "Invalid version")
+          require(re.fullmatch(r"ko-win-[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}", tag)
+                  and ".." not in tag and not tag.endswith((".", ".lock")) and tag.lower() != latest, "Invalid tag")
+
+          def validate(data):
+              doc = json.loads(data[manifest])
+              digest = hashlib.sha256(data[archive]).hexdigest()
+              expected = dict(commit=commit, target="windows-x86_64", asset=archive, release_tag=tag,
+                              url=f"https://github.com/{repo}/releases/download/{tag}/{archive}",
+                              version=version, sha256=digest, core_min=json.loads(local[manifest])["core_min"])
+              require(doc == expected and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", doc["core_min"]), "Manifest mismatch")
+              require(data[sums] == f"{digest}  {archive}\n".encode(), "SHA256SUMS mismatch")
+              require(data[installer] and data[installer] == local[installer], "Installer mismatch")
+
+          validate(local)  # No API mutations before validating the entire local artifact.
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args])
+
+          def api(path, *args):
+              return json.loads(gh("api", f"repos/{repo}/{path}", *args) or b"null")
+
+          def release(name):
+              pages = api("releases?per_page=100", "--paginate", "--slurp")
+              matches = [r for page in pages for r in page if r["tag_name"] == name]
+              require(len(matches) <= 1, f"Ambiguous releases for {name}")
+              return matches[0] if matches else None
+
+          def ref(name):
+              matches = api(f"git/matching-refs/tags/{name}")
+              return next((r["object"]["sha"] for r in matches if r["ref"] == "refs/tags/" + name), None)
+
+          def prepare(name):
+              existing = release(name)
+              sha = ref(name)
+              if name != latest:
+                  require(sha in (None, commit), f"Immutable tag conflict: {name}")
+                  if existing and not sha:
+                      require(existing["draft"] and existing["target_commitish"] == commit, "Unbound release")
+              if not sha:
+                  api("git/refs", "--method", "POST", "-f", f"ref=refs/tags/{name}", "-f", f"sha={commit}")
+              if not existing:
+                  gh("release", "create", name, "--verify-tag", "--target", commit, "--draft", "--prerelease",
+                     "--title", f"Herdr Korean for Windows x64 ({name})", "--notes", f"Unsigned Windows x64 build. Source: {commit}")
+                  existing = release(name)
+                  require(existing and existing["draft"], "Draft not found")
+              return existing
+
+          def assets(r):
+              return {a["name"]: a["id"] for a in api(f"releases/{r['id']}/assets?per_page=100") if a["state"] == "uploaded"}
+
+          def download(asset_id):
+              return gh("api", f"repos/{repo}/releases/assets/{asset_id}", "-H", "Accept: application/octet-stream")
+
+          def publish_draft(r, names):
+              name = r["tag_name"]
+              gh("release", "upload", name, *names, "--clobber")
+              remote = assets(r)
+              require(set(remote) == set(names), "Unexpected draft assets")
+              for key in names:
+                  require(download(remote[key]) == local[key], f"Upload mismatch: {key}")
+              if name != latest:
+                  require(ref(name) == commit, "Immutable tag changed")
+              gh("release", "edit", name, "--draft=false", "--prerelease")
+              published = release(name)
+              require(published and not published["draft"] and published["prerelease"], "Release not public")
+
+          previous, staged = "previous-" + manifest, "next-" + manifest
+
+          def check_latest_commit():
+              head = api("git/ref/heads/codex/korean")["object"]["sha"]
+              if head == commit:
+                  return
+              # A failed ref update can leave an older tag pointing at a newer manifest.
+              # Only allow retries of the build already served to users.
+              require(ref(latest) == commit, "Stale codex/korean build")
+              rolling = release(latest)
+              require(rolling and not rolling["draft"], "No published latest release to retry")
+              current = assets(rolling)
+              pointer = current.get(manifest) or current.get(previous)
+              require(pointer and json.loads(download(pointer))["commit"] == commit, "Stale latest manifest")
+
+          if not suffix:
+              check_latest_commit()
+          immutable = prepare(tag)
+          if immutable["draft"]:
+              publish_draft(immutable, files)
+          else:
+              # A rerun can rebuild different gzip bytes. The already published, verified build wins.
+              require(immutable["prerelease"], "Unexpected release type")
+              remote = assets(immutable)
+              saved = {key: download(remote[key]) for key in files}
+              validate(saved)
+              local[manifest] = saved[manifest]
+              Path(manifest).write_bytes(saved[manifest])
+
+          if suffix:
+              raise SystemExit(0)
+
+          def rename(asset_id, name):
+              api(f"releases/assets/{asset_id}", "--method", "PATCH", "-f", f"name={name}")
+
+          def rotate_manifest(rolling):
+              current = assets(rolling)
+              require(installer in current, "Missing latest bootstrap")
+              require(manifest in current or previous in current, "Missing latest manifest")
+              if manifest in current and download(current[manifest]) == local[manifest]:
+                  return
+              Path(staged).write_bytes(local[manifest])
+              try:
+                  gh("release", "upload", latest, staged, "--clobber")
+                  pending = assets(rolling)[staged]
+                  require(download(pending) == local[manifest], f"Upload mismatch: {staged}")
+                  # If cancelled between renames, keep serving previous until promotion succeeds.
+                  if manifest in current:
+                      if previous in current:
+                          api(f"releases/assets/{current[previous]}", "--method", "DELETE")
+                      rename(current[manifest], previous)
+                  rename(pending, manifest)
+              except Exception:
+                  # Either PATCH may have succeeded before its response was lost.
+                  live = assets(rolling)
+                  if manifest not in live and previous in live:
+                      rename(live[previous], manifest)
+                  raise
+
+          check_latest_commit()  # The branch may have moved while uploading the immutable build.
+          rolling = prepare(latest)
+          if rolling["draft"]:
+              # The public installer URL is permanent. Only versioned releases get new scripts.
+              publish_draft(rolling, (installer, manifest))
+          else:
+              require(rolling["prerelease"], "Unexpected rolling release type")
+              rotate_manifest(rolling)
+          if ref(latest) != commit:
+              api(f"git/refs/tags/{latest}", "--method", "PATCH", "-f", f"sha={commit}", "-F", "force=true")
+          gh("release", "edit", latest, "--prerelease", "--notes", f"Unsigned Windows x64 build. Current release: {tag}")
+          PY

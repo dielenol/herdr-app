@@ -365,13 +365,25 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
 
 const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 
+fn korean_build_flag(value: Option<&str>) -> bool {
+    matches!(value, Some("1"))
+}
+
+pub(crate) fn korean_build() -> bool {
+    korean_build_flag(option_env!("HERDR_APP_KOREAN_BUILD"))
+}
+
+fn default_language() -> Option<&'static str> {
+    korean_build().then_some("ko")
+}
+
 /// settings.json: preferences used where a layout leaves its look unset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Person {
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
     pub zoom: f32,
-    /// The interface language: "en" (default), "zh-CN" or "ko" (i18n.rs).
+    /// The interface language: "en", "zh-CN" or "ko" (i18n.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     pub sounds: Sounds,
@@ -494,7 +506,8 @@ impl Default for Person {
     fn default() -> Self {
         Person {
             zoom: 1.0,
-            language: None,
+            // Setup reads Person directly, before the main window composes Settings.
+            language: default_language().map(str::to_owned),
             sounds: Sounds::default(),
             core: None,
             wsl: None,
@@ -613,7 +626,7 @@ impl Default for Settings {
             ui_font_family: "Geist".into(),
             ui_font_size: 13.0,
             zoom: 1.0,
-            language: "en".into(),
+            language: default_language().unwrap_or("en").into(),
             theme: DEFAULT_DARK.into(),
             theme_light: DEFAULT_LIGHT.into(),
             theme_dark: DEFAULT_DARK.into(),
@@ -662,7 +675,7 @@ impl Settings {
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
             ui_font_size: d.ui_font_size,
             zoom: person.zoom,
-            language: crate::i18n::normalize(person.language.as_deref().unwrap_or("en")).to_owned(),
+            language: crate::i18n::normalize(person.language.as_deref().unwrap_or(&d.language)).to_owned(),
             theme: if dark { theme_dark.clone() } else { theme_light.clone() },
             theme_light,
             theme_dark,
@@ -807,6 +820,8 @@ fn normalize_wsl(wsl: Option<String>) -> Option<String> {
 
 fn parse_person(text: &str) -> Result<Person, String> {
     let mut person: Person = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // An explicit JSON null also means no preference, including during setup.
+    person.language = person.language.or_else(|| default_language().map(str::to_owned));
     person.wsl = normalize_wsl(person.wsl);
     if !(ZOOM_MIN..=ZOOM_MAX).contains(&person.zoom) {
         return Err(format!("zoom {} is outside {ZOOM_MIN}..{ZOOM_MAX}", person.zoom));
@@ -1441,9 +1456,39 @@ mod tests {
     }
 
     #[test]
-    fn interface_language_is_opt_in_and_normalized() {
+    fn korean_build_flag_defaults_off() {
+        assert!(!korean_build_flag(None));
+    }
+
+    #[test]
+    fn korean_build_flag_rejects_empty() {
+        assert!(!korean_build_flag(Some("")));
+    }
+
+    #[test]
+    fn korean_build_flag_rejects_zero() {
+        assert!(!korean_build_flag(Some("0")));
+    }
+
+    #[test]
+    fn korean_build_flag_accepts_one() {
+        assert!(korean_build_flag(Some("1")));
+    }
+
+    #[test]
+    fn korean_build_defaults_only_an_unspecified_interface_language() {
         let look = crate::layout::Look::default();
-        for (json, expected) in [("{}", "en"), (r#"{"language":"KO"}"#, "ko"), (r#"{"language":"fr"}"#, "en")] {
+        let default = if option_env!("HERDR_APP_KOREAN_BUILD") == Some("1") { "ko" } else { "en" };
+        for json in ["{}", r#"{"language":null}"#] {
+            let fresh = parse_person(json).unwrap();
+            assert_eq!(fresh.language.as_deref().unwrap_or("en"), default);
+            assert_eq!(fresh.zoom, 1.0);
+        }
+        assert_eq!(Settings::compose(&Person { language: None, ..Person::default() }, &look, false).language, default);
+        for (json, expected) in [
+            (r#"{"language":"en"}"#, "en"), (r#"{"language":"zh-CN"}"#, "zh-CN"),
+            (r#"{"language":"KO"}"#, "ko"), (r#"{"language":"fr"}"#, "en"),
+        ] {
             let person = parse_person(json).unwrap();
             assert_eq!(Settings::compose(&person, &look, false).language, expected);
         }
